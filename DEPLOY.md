@@ -3,8 +3,13 @@
 Goal: a stable URL like `https://seo-dashboard-xxxx.onrender.com/runs/1` that works 24/7
 (even when your laptop is off) and asks the director for a password.
 
-We use **Render** (beginner-friendly, supports Docker + a persistent disk for SQLite).
-Cost: ~**$7/month** (Starter plan; the free tier sleeps and loses the database).
+We use **Render** (beginner-friendly, supports Docker, no credit card on free).
+
+**Free tier (what we're using):** $0, no card. ⚠️ It **sleeps after ~15 min idle** and
+**resets the database** on wake — so it's perfect for a live demo (deploy → crawl → send
+link → director views within the session), but data is not saved for days. To make it
+permanent later: in `render.yaml` change `plan: free` → `plan: starter` and add a disk
+(see the "permanent" note at the bottom). That's ~$7/mo.
 
 ---
 
