@@ -209,10 +209,9 @@ def select_keyword(page: dict[str, Any], keyword_rows: list[dict[str, Any]], tar
         keyword_l = keyword.lower()
         country = normalize_country_language(str(row.get("country") or row.get("location") or ""))
         language = normalize_country_language(str(row.get("language") or row.get("lang") or ""))
-        if target_country and country and country != target_country:
-            continue
-        if target_lang and language and language != target_lang:
-            continue
+        # NOTE: country/language are SOFT signals (a small bonus below), never a hard
+        # filter. Uploaded keywords are already chosen for the user's site, so a mistyped
+        # market (e.g. "swizerland") must not discard every keyword.
 
         if spec:
             if any(block in keyword_l for block in spec["block"]):
@@ -233,6 +232,10 @@ def select_keyword(page: dict[str, Any], keyword_rows: list[dict[str, Any]], tar
         overlap = sum(1 for token in meaningful_words(keyword_l) if token in haystack)
         score += overlap * 10
         score += min(volume, 5000) / 100
+        if target_country and country == target_country:
+            score += 8   # soft bonus for a market match (not a requirement)
+        if target_lang and language == target_lang:
+            score += 8
         candidates.append({"keyword": keyword, "volume": row_volume(row), "score": score, "category": category})
 
     if not candidates:
