@@ -1,0 +1,19 @@
+# Render Blueprint — auto-creates the dashboard as an always-on web service
+# with a persistent disk for the SQLite database.
+services:
+  - type: web
+    name: seo-dashboard
+    runtime: docker
+    plan: starter            # $7/mo, always-on (free tier sleeps + has no disk)
+    healthCheckPath: /healthz
+    disk:
+      name: data
+      mountPath: /data       # SQLite DB persists here across deploys/restarts
+      sizeGB: 2
+    envVars:
+      - key: SEO_DASHBOARD_DB
+        value: /data/seo_dashboard.sqlite3
+      - key: DASHBOARD_USER
+        value: director
+      - key: DASHBOARD_PASSWORD
+        sync: false           # you set this in the Render dashboard (the password)
