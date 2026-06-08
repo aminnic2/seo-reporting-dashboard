@@ -927,6 +927,15 @@ def filter_bar(table_id: str, options: list[tuple[str, str]]) -> str:
     return f"<div class='fbar' id='{table_id}-bar'>{buttons}</div>"
 
 
+def sortable_th(table_id: str, label: str, col: int, numeric: bool = False) -> str:
+    """Render a clickable column header that sorts the table by that column (toggles asc/desc)."""
+    js_num = "true" if numeric else "false"
+    return (
+        f"<th data-col='{col}' onclick=\"sortT('{table_id}',{col},{js_num})\">"
+        f"{escape(label)}<span class='arr'> ⇅</span></th>"
+    )
+
+
 def check_label(check_type: str | None) -> str:
     return CHECK_LABELS.get(str(check_type or ""), safe(check_type))
 
@@ -1144,6 +1153,9 @@ def html_page(title: str, body: str) -> HTMLResponse:
             .fbar {{ margin: 8px 0; }}
             .fbar button {{ padding: 4px 10px; margin: 0 5px 5px 0; border: 1px solid #ccc; background: #fff; cursor: pointer; border-radius: 4px; font-size: 12px; }}
             .fbar button.active {{ background: #222; color: #fff; border-color: #222; }}
+            th[data-col] {{ cursor: pointer; user-select: none; }}
+            th[data-col]:hover {{ background: #333; }}
+            .arr {{ opacity: 0.55; font-size: 11px; }}
           </style>
         </head>
         <body><header><strong>SEO Dashboard</strong></header><main>{body}</main>
@@ -1157,6 +1169,30 @@ def html_page(title: str, body: str) -> HTMLResponse:
           }}
           var bar = document.getElementById(id + '-bar');
           if (bar) {{ var bs = bar.querySelectorAll('button'); for (var j = 0; j < bs.length; j++) {{ bs[j].className = (bs[j].getAttribute('data-v') === val) ? 'active' : ''; }} }}
+        }}
+        function sortT(id, col, numeric) {{
+          var t = document.getElementById(id); if (!t) return;
+          var rows = Array.prototype.slice.call(t.querySelectorAll('tr.frow'));
+          if (!rows.length) return;
+          var dir = (t.getAttribute('data-sc') === String(col) && t.getAttribute('data-sd') === 'desc') ? 'asc' : 'desc';
+          rows.sort(function(a, b) {{
+            var x = (a.children[col] ? a.children[col].innerText : '').trim();
+            var y = (b.children[col] ? b.children[col].innerText : '').trim();
+            if (numeric) {{
+              var nx = parseFloat(x.replace(/[^0-9.-]/g, '')); if (isNaN(nx)) nx = -1;
+              var ny = parseFloat(y.replace(/[^0-9.-]/g, '')); if (isNaN(ny)) ny = -1;
+              return dir === 'asc' ? nx - ny : ny - nx;
+            }}
+            return dir === 'asc' ? x.localeCompare(y) : y.localeCompare(x);
+          }});
+          var parent = rows[0].parentNode;
+          rows.forEach(function(r) {{ parent.appendChild(r); }});
+          t.setAttribute('data-sc', String(col)); t.setAttribute('data-sd', dir);
+          var ths = t.querySelectorAll('th[data-col]');
+          for (var i = 0; i < ths.length; i++) {{
+            var a = ths[i].querySelector('.arr');
+            if (a) a.textContent = (ths[i].getAttribute('data-col') === String(col)) ? (dir === 'asc' ? ' ▲' : ' ▼') : ' ⇅';
+          }}
         }}
         </script>
         </body></html>
@@ -1280,7 +1316,7 @@ def run_overview(run_id: int):
         <div class='section'>
           <div class='section-header'><h3>Page List</h3><span class='pill'>Click a URL for details</span></div>
           {filter_bar('pl', [("all", "All"), ("critical", "Critical"), ("needswork", "Needs Work"), ("healthy", "Healthy"), ("indexable", "Indexable"), ("notindexable", "Not indexable"), ("brokenredirect", "Broken/Redirect")])}
-          <table id='pl'><tr><th>URL</th><th>Page Type</th><th>HTTP</th><th>Indexable</th><th>Words</th><th>Open Tasks</th></tr>{page_rows}</table>
+          <table id='pl'><tr><th>URL</th>{sortable_th('pl', 'Page Type', 1)}{sortable_th('pl', 'HTTP', 2, True)}{sortable_th('pl', 'Indexable', 3)}{sortable_th('pl', 'Words', 4, True)}{sortable_th('pl', 'Open Tasks', 5, True)}</tr>{page_rows}</table>
         </div>
         """,
     )
