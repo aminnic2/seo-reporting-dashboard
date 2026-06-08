@@ -195,13 +195,22 @@ def normalize_country_language(value: str | None) -> str:
 
 
 def select_keyword(page: dict[str, Any], keyword_rows: list[dict[str, Any]], target_market: str, target_language: str) -> dict[str, Any]:
+    """Decide the page's keyword targeting:
+    1. Detect the *current focus keyword* from page evidence.
+    2. From the uploaded keyword data, find a *category-relevant* better keyword (real
+       volume only). If one exists and differs from the current keyword, recommend it.
+    3. Otherwise KEEP the current keyword — never invent a keyword or a fake gap.
+    The ``final_keyword`` is what later checks (density/anchors/images) must use.
+    """
     topic = detect_topic(page)
     spec = PRODUCT_GROUPS.get(topic)
-    current = detect_current_keyword(page)
-    candidates = []
+    cur = detect_current_keyword(page)
+    current_kw = cur["keyword"]
+    current_evidence = cur["sources"]
     target_country = normalize_country_language(target_market)
     target_lang = normalize_country_language(target_language)
 
+    candidates = []
     for row in keyword_rows:
         keyword = row_keyword(row)
         if not keyword:
@@ -209,17 +218,15 @@ def select_keyword(page: dict[str, Any], keyword_rows: list[dict[str, Any]], tar
         keyword_l = keyword.lower()
         country = normalize_country_language(str(row.get("country") or row.get("location") or ""))
         language = normalize_country_language(str(row.get("language") or row.get("lang") or ""))
-        # NOTE: country/language are SOFT signals (a small bonus below), never a hard
-        # filter. Uploaded keywords are already chosen for the user's site, so a mistyped
-        # market (e.g. "swizerland") must not discard every keyword.
+        # country/language are SOFT signals (bonus below), never a hard filter — uploaded
+        # keywords are already chosen for the site, so a mistyped market must not discard them.
 
+        # Category correctness: a ring page must not get creolen/earrings, etc.
         if spec:
             if any(block in keyword_l for block in spec["block"]):
                 continue
             if not any(allow in keyword_l for allow in spec["allow"]):
                 continue
-        elif topic == "general":
-            pass
 
         category = row_category(row)
         volume = row_volume(row) or 0
@@ -233,39 +240,92 @@ def select_keyword(page: dict[str, Any], keyword_rows: list[dict[str, Any]], tar
         score += overlap * 10
         score += min(volume, 5000) / 100
         if target_country and country == target_country:
-            score += 8   # soft bonus for a market match (not a requirement)
+            score += 8
         if target_lang and language == target_lang:
             score += 8
         candidates.append({"keyword": keyword, "volume": row_volume(row), "score": score, "category": category})
 
-    if not candidates:
-        return {
-            "current_keyword": current or "Not Available",
-            "recommended_keyword": "Keyword Gap",
-            "search_volume": "Not Available",
-            "keyword_status": "Keyword Gap",
-            "topic": topic,
-            "selection_reason": "No category-relevant keyword found in keyword data.",
-        }
+    best = None
+    if candidates:
+        best = sorted(candidates, key=lambda item: (item["score"], item["volume"] or 0, -len(item["keyword"])), reverse=True)[0]
 
-    best = sorted(candidates, key=lambda item: (item["score"], item["volume"] or 0, -len(item["keyword"])), reverse=True)[0]
+    # A "better" keyword exists only if we found a category-relevant candidate that is
+    # genuinely different from what the page already targets.
+    has_better = bool(best) and best["keyword"].lower().strip() != (current_kw or "").lower().strip()
+    if has_better:
+        better_keyword = best["keyword"]
+        better_volume = best["volume"]
+        final_keyword = best["keyword"]
+    else:
+        better_keyword = None
+        better_volume = None
+        final_keyword = current_kw or (best["keyword"] if best else "")
+
     return {
-        "current_keyword": current or "Not Available",
-        "recommended_keyword": best["keyword"],
-        "search_volume": best["volume"] if best["volume"] is not None else "Not Available",
-        "keyword_status": "Healthy" if current and best["keyword"].lower() in current.lower() else "Needs Work",
         "topic": topic,
-        "selection_reason": f"Selected by topic match ({topic}) and search volume.",
+        "current_keyword": current_kw or "Not Available",
+        "current_evidence": current_evidence or "page URL, title and body signals",
+        "has_better": has_better,
+        "better_keyword": better_keyword,
+        "better_volume": better_volume,
+        "final_keyword": final_keyword or "Not Available",
+        # back-compat keys (older callers / tests):
+        "recommended_keyword": final_keyword or "Not Available",
+        "search_volume": better_volume if better_volume is not None else "Not Available",
+        "keyword_status": "Needs Work" if has_better else "Healthy",
     }
 
 
-def detect_current_keyword(page: dict[str, Any]) -> str:
-    signals = " ".join(str(page.get(key) or "") for key in ["title", "h1", "meta_description", "url"])
-    tokens = meaningful_words(signals)
-    if not tokens:
-        return ""
-    counts = Counter(tokens)
-    return counts.most_common(1)[0][0]
+_GENERIC_KW = {
+    "online", "shop", "kaufen", "finden", "schweiz", "swiss", "beste", "besten", "modelle",
+    "home", "page", "www", "com", "der", "die", "das", "und", "mit", "fur", "sie", "ich",
+    "wie", "new", "neu", "example-shop", "jetzt", "hier", "mehr", "alle", "the", "for", "and", "with",
+}
+
+
+def detect_current_keyword(page: dict[str, Any]) -> dict[str, Any]:
+    """Detect the keyword a page currently appears optimized for, using page evidence
+    (URL slug + SEO title + H1 are the strongest signals; body repetition reinforces).
+    Returns {"keyword": str, "sources": str} where ``sources`` explains the evidence."""
+    url = str(page.get("url") or "").lower()
+    slug = re.sub(r"^https?://[^/]+", "", url)
+    slug_tokens = set(meaningful_words(slug.replace("-", " ").replace("/", " ").replace("_", " ")))
+    title_tokens = set(meaningful_words(str(page.get("title") or "")))
+    h1_tokens = set(meaningful_words(str(page.get("h1") or "")))
+    meta_tokens = set(meaningful_words(str(page.get("meta_description") or "")))
+    body_counts = Counter(meaningful_words(str(page.get("visible_text") or "")))
+
+    candidates = {t for t in (slug_tokens | title_tokens | h1_tokens) if len(t) > 2 and t not in _GENERIC_KW}
+    if not candidates:
+        if body_counts:
+            top = [w for w, _ in body_counts.most_common(5) if w not in _GENERIC_KW and len(w) > 2]
+            if top:
+                return {"keyword": top[0], "sources": "repeated body text"}
+        return {"keyword": "", "sources": ""}
+
+    def score(token: str) -> tuple[int, list[str]]:
+        points, sources = 0, []
+        if token in slug_tokens:
+            points += 3
+            sources.append("URL slug")
+        if token in title_tokens:
+            points += 2
+            sources.append("SEO title")
+        if token in h1_tokens:
+            points += 2
+            sources.append("H1")
+        if token in meta_tokens:
+            points += 1
+        body_hits = body_counts.get(token, 0)
+        points += min(body_hits, 5)
+        if body_hits >= 3:
+            sources.append("repeated body text")
+        return points, sources
+
+    scored = sorted(((token, *score(token)) for token in candidates), key=lambda item: item[1], reverse=True)
+    keyword, _, sources = scored[0]
+    sources_text = ", ".join(dict.fromkeys(sources)) or "page URL and title signals"
+    return {"keyword": keyword, "sources": sources_text}
 
 
 def keyword_density(visible_text: str, keyword: str) -> dict[str, Any]:

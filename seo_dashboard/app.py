@@ -627,50 +627,79 @@ def compute_and_insert_checks(conn, run_id: int, page_id: int, page: dict[str, A
         str(project_context.get("target_market") or ""),
         str(project_context.get("target_language") or ""),
     )
+    topic = str(keyword_pick.get("topic") or "")
+    _topic_label = {"broad_jewelry": "jewelry", "care": "care/cleaning"}.get(topic, topic)
+    topic_descriptor = f"this {_topic_label} page" if (topic and topic != "general") else "this page"
     current_keyword = str(keyword_pick["current_keyword"])
-    recommended_keyword = str(keyword_pick["recommended_keyword"])
-    search_volume = keyword_pick["search_volume"]
+    has_better = bool(keyword_pick.get("has_better"))
+    better_keyword = keyword_pick.get("better_keyword")
+    better_volume = keyword_pick.get("better_volume")
+    final_keyword = str(keyword_pick["final_keyword"])
+
+    # 1) Current focus keyword (evidence-based)
+    if current_keyword and current_keyword != "Not Available":
+        cur_status = "Healthy"
+        cur_detail = f"Detected focus keyword “{current_keyword}” from {keyword_pick['current_evidence']}."
+    else:
+        cur_status = "Needs Work"
+        cur_detail = "No clear focus keyword could be detected from the URL, title, H1, or body text."
     checks.append((
-        "current_optimized_keyword",
-        None,
-        "Healthy" if current_keyword != "Not Available" else "Needs Work",
-        f"Detected current keyword signal from URL/title/H1/meta/body signals: {current_keyword}.",
-        "Use one clear target keyword across title, H1, meta description, body copy, anchors, and image text where accurate.",
+        "current_optimized_keyword", None, cur_status, cur_detail,
+        "Use one clear target keyword across the title, H1, meta description, body copy, anchors, and image text.",
     ))
-    checks.append((
-        "better_keyword_suggestion",
-        None,
-        "Keyword Gap" if recommended_keyword == "Keyword Gap" else keyword_pick["keyword_status"],
-        f"Recommended keyword: {recommended_keyword}. Search volume: {search_volume}. Source: uploaded keyword rows or Keyword Data.",
-        "Use the recommended keyword only when it matches the page intent. Add keyword research first when this is a Keyword Gap.",
-    ))
-    density = keyword_density(visible_text, str(keyword_pick["recommended_keyword"]))
+
+    # 2) Better keyword suggestion (only real uploaded keywords; otherwise keep current)
+    if has_better:
+        vol_txt = f" and has {better_volume} monthly searches" if better_volume else ""
+        better_status = "Needs Work"
+        better_detail = f"Recommended keyword: {better_keyword}, because it matches {topic_descriptor}{vol_txt}."
+        better_rec = f"Optimize this page for “{better_keyword}” in the title, H1, body, anchors, and image text."
+    else:
+        better_status = "Healthy"
+        if keyword_rows:
+            better_detail = "Current keyword appears relevant. No better keyword was found in the uploaded keyword data. Keep this keyword."
+        else:
+            better_detail = "Current keyword appears relevant. No keyword data was uploaded to compare against. Keep this keyword."
+        better_rec = "Keep the current keyword. Add keyword research later if you want volume-backed alternatives."
+    checks.append(("better_keyword_suggestion", None, better_status, better_detail, better_rec))
+
+    # 3) Keyword density on the FINAL target keyword (better if recommended, else current)
+    density = keyword_density(visible_text, final_keyword)
     low_text_warning = ""
     if density["word_count"] and density["word_count"] < 50:
-        low_text_warning = " Only a small amount of visible_text was provided; send the full page text from n8n for reliable density."
-    if density["occurrences"] is None:
-        density_detail = "Keyword density skipped because no category-relevant keyword was assigned."
-    elif density.get("match_type") == "token_coverage":
-        kw_terms = ", ".join(meaningful_words(str(keyword_pick["recommended_keyword"]))) or str(keyword_pick["recommended_keyword"])
-        density_detail = (
-            f"The exact phrase \"{keyword_pick['recommended_keyword']}\" was not found, but its terms "
-            f"({kw_terms}, including German compound words) appear {density['occurrences']} time(s) "
-            f"in {density['word_count']} meaningful words.{low_text_warning}"
-        )
+        low_text_warning = " Only a small amount of page text was available, so this is approximate."
+    if density["occurrences"] is None or not density["word_count"]:
+        density_status = "Skipped / Not Available"
+        density_detail = "Keyword density was skipped (no target keyword, or no readable text on this page)."
     else:
-        density_detail = (
-            f"{keyword_pick['recommended_keyword']} appears {density['occurrences']} time(s) "
-            f"in {density['word_count']} meaningful words.{low_text_warning}"
-        )
-    density_status = "Skipped / Not Available" if density["density"] is None else ("Healthy" if 0.5 <= density["density"] <= 2.5 else "Needs Work")
-    checks.append(("keyword_density", density["density"], density_status, density_detail, "Use the target keyword naturally in headings, opening copy, body text, anchors, and image text where accurate."))
+        if density.get("match_type") == "token_coverage":
+            density_detail = (
+                f"The exact phrase “{final_keyword}” was not found, but its terms appear "
+                f"{density['occurrences']} time(s) in {density['word_count']} meaningful words.{low_text_warning}"
+            )
+        else:
+            density_detail = f"“{final_keyword}” appears {density['occurrences']} time(s) in {density['word_count']} meaningful words.{low_text_warning}"
+        density_status = "Healthy" if (density["density"] is not None and 0.5 <= density["density"] <= 2.5) else "Needs Work"
+    checks.append(("keyword_density", density["density"], density_status, density_detail, f"Use “{final_keyword}” naturally in headings, opening copy, body text, anchors, and image text."))
 
-    anchor_status, anchor_detail, anchor_rec = internal_anchor_check(page, recommended_keyword)
+    # 4) Internal linking / anchors vs the final keyword
+    anchor_status, anchor_detail, anchor_rec = internal_anchor_check(page, final_keyword)
     checks.append(("internal_linking_anchors", None, anchor_status, anchor_detail, anchor_rec))
 
+    # 5) Image alt / title vs the final keyword
     image_status, image_detail, _, _ = image_alt_status(page.get("images") or [])
-    checks.append(("image_alt_title", None, image_status, image_detail, "Use descriptive image alt text related to the page topic where accurate."))
+    image_kw_note = ""
+    if final_keyword and final_keyword != "Not Available":
+        imgs = page.get("images") or []
+        kw_tokens = set(meaningful_words(final_keyword))
+        relevant = sum(1 for im in imgs if kw_tokens & set(meaningful_words(str(im.get("alt") or "") + " " + str(im.get("title") or ""))))
+        image_kw_note = f" {relevant} image(s) mention the target keyword in alt/title text."
+    checks.append((
+        "image_alt_title", None, image_status, image_detail + image_kw_note,
+        f"Add descriptive image alt text; include “{final_keyword}” only where it accurately describes the image.",
+    ))
 
+    # 6) Text relevance to the initial business input
     relevance_status, relevance_detail, relevance_rec = text_relevance_check(visible_text, page, project_context)
     checks.append(("text_relevance_input", None, relevance_status, relevance_detail, relevance_rec))
 
@@ -844,6 +873,58 @@ def safe(value: Any) -> str:
 
 def status_class(status: str | None) -> str:
     return safe(status).replace(" ", "").replace("/", "")
+
+
+_SEVERITY_ORDER = {
+    "Critical": 0, "Broken": 0,
+    "Needs Work": 1, "Keyword Gap": 1, "Not Indexable": 1, "Redirect": 1,
+    "Healthy": 2,
+}
+
+
+def severity_rank(status: Any) -> int:
+    """Rank for "problems first" ordering: Critical → Needs Work → Healthy → Skipped."""
+    return _SEVERITY_ORDER.get(str(status or "").strip(), 3)
+
+
+def priority_rank(priority: Any) -> int:
+    return {"High": 0, "Critical": 0, "Medium": 1, "Needs Work": 1, "Low": 2}.get(str(priority or "").strip(), 3)
+
+
+def priority_rank_tag(priority: Any) -> str:
+    p = str(priority or "").strip().lower()
+    if p in ("high", "critical"):
+        return "high"
+    if p in ("low",):
+        return "low"
+    return "medium"
+
+
+TASK_FILTERS = [("all", "All"), ("open", "Open"), ("done", "Done"), ("high", "High"), ("medium", "Medium"), ("low", "Low")]
+
+
+def filter_tag(status: Any) -> str:
+    """Normalize a status into one of 4 filter buckets: critical / needswork / healthy / skipped."""
+    sc = status_class(status).lower()
+    if sc in ("broken",):
+        return "critical"
+    if sc in ("keywordgap", "notindexable", "redirect"):
+        return "needswork"
+    if sc in ("skippednotavailable", "notavailable", ""):
+        return "skipped"
+    return sc  # critical, needswork, healthy
+
+
+STATUS_FILTERS = [("all", "All"), ("critical", "Critical"), ("needswork", "Needs Work"), ("healthy", "Healthy"), ("skipped", "Skipped")]
+
+
+def filter_bar(table_id: str, options: list[tuple[str, str]]) -> str:
+    """Render lightweight client-side filter chips for a table (id must match the table)."""
+    buttons = "".join(
+        f"<button class='{'active' if i == 0 else ''}' data-v='{val}' onclick=\"flt('{table_id}','{val}')\">{escape(label)}</button>"
+        for i, (val, label) in enumerate(options)
+    )
+    return f"<div class='fbar' id='{table_id}-bar'>{buttons}</div>"
 
 
 def check_label(check_type: str | None) -> str:
@@ -1060,9 +1141,25 @@ def html_page(title: str, body: str) -> HTMLResponse:
             .NotAvailable, .SkippedNotAvailable {{ background: #eeeeee; }}
             .muted {{ color: #666; }}
             .small {{ font-size: 13px; }}
+            .fbar {{ margin: 8px 0; }}
+            .fbar button {{ padding: 4px 10px; margin: 0 5px 5px 0; border: 1px solid #ccc; background: #fff; cursor: pointer; border-radius: 4px; font-size: 12px; }}
+            .fbar button.active {{ background: #222; color: #fff; border-color: #222; }}
           </style>
         </head>
-        <body><header><strong>SEO Dashboard</strong></header><main>{body}</main></body></html>
+        <body><header><strong>SEO Dashboard</strong></header><main>{body}</main>
+        <script>
+        function flt(id, val) {{
+          var t = document.getElementById(id); if (!t) return;
+          var rows = t.querySelectorAll('tr.frow');
+          for (var i = 0; i < rows.length; i++) {{
+            var tags = ' ' + (rows[i].getAttribute('data-f') || '') + ' ';
+            rows[i].style.display = (val === 'all' || tags.indexOf(' ' + val + ' ') >= 0) ? '' : 'none';
+          }}
+          var bar = document.getElementById(id + '-bar');
+          if (bar) {{ var bs = bar.querySelectorAll('button'); for (var j = 0; j < bs.length; j++) {{ bs[j].className = (bs[j].getAttribute('data-v') === val) ? 'active' : ''; }} }}
+        }}
+        </script>
+        </body></html>
         """
     )
 
@@ -1105,7 +1202,7 @@ def run_overview(run_id: int):
             ).fetchall()
         }
 
-    website_rows = build_website_health_rows(run, pages, checks)
+    website_rows = sorted(build_website_health_rows(run, pages, checks), key=lambda r: severity_rank(r.get("status")))
     website_status = phase_status([row["status"] for row in website_rows])
     page_health_status = phase_status([row["status"] for row in checks if str(row["check_type"]).startswith("page_")])
     keyword_status = phase_status([
@@ -1133,12 +1230,22 @@ def run_overview(run_id: int):
     """
 
     website_table = "".join(
-        f"<tr class='{status_class(row.get('status'))}'><td>{check_label(row.get('check_type'))}</td><td>{safe(row.get('status'))}</td><td>{safe(row.get('score_label'))}</td><td>{safe(row.get('detail'))}</td><td>{safe(row.get('recommendation'))}</td><td>{safe(row.get('previous_value'))}</td><td>{safe(row.get('change_direction'))}</td></tr>"
+        f"<tr class='frow {status_class(row.get('status'))}' data-f='{filter_tag(row.get('status'))}'><td>{check_label(row.get('check_type'))}</td><td>{safe(row.get('status'))}</td><td>{safe(row.get('score_label'))}</td><td>{safe(row.get('detail'))}</td><td>{safe(row.get('recommendation'))}</td><td>{safe(row.get('previous_value'))}</td><td>{safe(row.get('change_direction'))}</td></tr>"
         for row in website_rows
     )
 
+    def _page_tags(page: dict[str, Any]) -> str:
+        broken = page_is_broken(page)
+        redirect = page_is_redirect(page)
+        indexable = bool(page.get("is_indexable"))
+        status_tag = "critical" if broken else ("needswork" if (redirect or not indexable) else "healthy")
+        tags = [status_tag, "indexable" if indexable else "notindexable"]
+        if broken or redirect:
+            tags.append("brokenredirect")
+        return " ".join(tags)
+
     page_rows = "".join(
-        f"<tr><td><a href='/pages/{page['id']}'>{safe(page['url'])}</a></td><td>{safe(page.get('page_type'))}</td><td>{safe(page.get('http_status'))}</td><td>{'Yes' if page.get('is_indexable') else 'No'}</td><td>{safe(page.get('word_count') or 0)}</td><td>{safe(task_counts.get(page['id'], 0))}</td></tr>"
+        f"<tr class='frow' data-f='{_page_tags(page)}'><td><a href='/pages/{page['id']}'>{safe(page['url'])}</a></td><td>{safe(page.get('page_type'))}</td><td>{safe(page.get('http_status'))}</td><td>{'Yes' if page.get('is_indexable') else 'No'}</td><td>{safe(page.get('word_count') or 0)}</td><td>{safe(task_counts.get(page['id'], 0))}</td></tr>"
         for page in pages
     )
     status_val = str(run.get("status") or "")
@@ -1167,11 +1274,13 @@ def run_overview(run_id: int):
         <p><a href='/runs/{run_id}/tasks'>Open recurring task board</a></p>
         <div class='section'>
           <div class='section-header'><h3>Overall Website Health</h3><span class='pill {status_class(website_status)}'>{safe(website_status)}</span></div>
-          <table><tr><th>Check</th><th>Status</th><th>Score / Value</th><th>What We Found</th><th>Recommendation</th><th>Previous</th><th>Change</th></tr>{website_table}</table>
+          {filter_bar('wh', STATUS_FILTERS)}
+          <table id='wh'><tr><th>Check</th><th>Status</th><th>Score / Value</th><th>What We Found</th><th>Recommendation</th><th>Previous</th><th>Change</th></tr>{website_table}</table>
         </div>
         <div class='section'>
           <div class='section-header'><h3>Page List</h3><span class='pill'>Click a URL for details</span></div>
-          <table><tr><th>URL</th><th>Page Type</th><th>HTTP</th><th>Indexable</th><th>Words</th><th>Open Tasks</th></tr>{page_rows}</table>
+          {filter_bar('pl', [("all", "All"), ("critical", "Critical"), ("needswork", "Needs Work"), ("healthy", "Healthy"), ("indexable", "Indexable"), ("notindexable", "Not indexable"), ("brokenredirect", "Broken/Redirect")])}
+          <table id='pl'><tr><th>URL</th><th>Page Type</th><th>HTTP</th><th>Indexable</th><th>Words</th><th>Open Tasks</th></tr>{page_rows}</table>
         </div>
         """,
     )
@@ -1207,23 +1316,28 @@ def page_detail(page_id: int):
         )
 
     def render_section(name: str, section_checks: list[dict[str, Any]]) -> str:
-        statuses = [row.get("status") for row in section_checks]
-        section_status = phase_status([str(status) for status in statuses if status])
+        # Keyword Check keeps its logical 1->6 order (later checks depend on the
+        # earlier keyword decision). Every other section shows problems first.
+        ordered = section_checks if name == "Keyword Check" else sorted(section_checks, key=lambda c: severity_rank(c.get("status")))
+        section_status = phase_status([str(row.get("status")) for row in ordered if row.get("status")])
+        table_id = "sec-" + name.lower().replace(" ", "").replace("/", "")
         rows = "".join(
-            f"<tr class='{status_class(check.get('status'))}'><td>{check_label(check.get('check_type'))}</td><td>{safe(check.get('status'))}</td><td>{safe(check.get('score_label'))}</td><td>{safe(check.get('detail'))}</td><td>{safe(check.get('recommendation'))}</td><td>{safe(check.get('previous_value'))}</td><td>{safe(check.get('change_direction'))}</td></tr>"
-            for check in section_checks
+            f"<tr class='frow {status_class(check.get('status'))}' data-f='{filter_tag(check.get('status'))}'><td>{check_label(check.get('check_type'))}</td><td>{safe(check.get('status'))}</td><td>{safe(check.get('score_label'))}</td><td>{safe(check.get('detail'))}</td><td>{safe(check.get('recommendation'))}</td><td>{safe(check.get('previous_value'))}</td><td>{safe(check.get('change_direction'))}</td></tr>"
+            for check in ordered
         )
         return f"""
         <div class='section'>
           <div class='section-header'><h3>{safe(name)}</h3><span class='pill {status_class(section_status)}'>{safe(section_status)}</span></div>
-          <table><tr><th>Check</th><th>Status</th><th>Score / Value</th><th>What We Found</th><th>Recommendation</th><th>Previous</th><th>Change</th></tr>{rows}</table>
+          {filter_bar(table_id, STATUS_FILTERS)}
+          <table id='{table_id}'><tr><th>Check</th><th>Status</th><th>Score / Value</th><th>What We Found</th><th>Recommendation</th><th>Previous</th><th>Change</th></tr>{rows}</table>
         </div>
         """
 
     sections = "".join(render_section(name, section_checks) for name, section_checks in checks_by_section.items())
 
+    tasks = sorted(tasks, key=lambda t: priority_rank(t.get("priority")))
     task_rows = "".join(
-        f"<tr><td>{safe(task['priority'])}</td><td>{check_label(task['check_type'])}</td><td>{safe(task['what_found'])}</td><td>{safe(task['recommendation'])}</td><td>{safe(task['done'])}</td></tr>"
+        f"<tr class='frow' data-f='{priority_rank_tag(task.get('priority'))} {'done' if str(task.get('done')).strip().lower() in ('yes','done','true') else 'open'}'><td>{safe(task['priority'])}</td><td>{check_label(task['check_type'])}</td><td>{safe(task['what_found'])}</td><td>{safe(task['recommendation'])}</td><td>{safe(task['done'])}</td></tr>"
         for task in tasks
     )
     return html_page(
@@ -1240,8 +1354,9 @@ def page_detail(page_id: int):
         </div>
         {sections}
         <div class='section'>
-          <div class='section-header'><h3>Task List</h3><span class='pill'>Human fixes, then recheck</span></div>
-          <table><tr><th>Priority</th><th>Check</th><th>What Found</th><th>Recommendation</th><th>Done</th></tr>{task_rows}</table>
+          <div class='section-header'><h3>Task List</h3><span class='pill'>Problems first &middot; human fixes, then recheck</span></div>
+          {filter_bar('ptasks', TASK_FILTERS)}
+          <table id='ptasks'><tr><th>Priority</th><th>Check</th><th>What Found</th><th>Recommendation</th><th>Done</th></tr>{task_rows}</table>
         </div>
         """,
     )
@@ -1263,7 +1378,7 @@ def task_board(run_id: int):
             ).fetchall()
         )
     rows = "".join(
-        f"<tr><td>{safe(task['priority'])}</td><td><a href='/pages/{task['page_id']}'>{safe(task.get('url'))}</a></td><td>{check_label(task['check_type'])}</td><td>{safe(task['what_found'])}</td><td>{safe(task['recommendation'])}</td><td>{safe(task['status'])}</td><td>{safe(task['done'])}</td></tr>"
+        f"<tr class='frow' data-f='{priority_rank_tag(task.get('priority'))} {'done' if str(task.get('done')).strip().lower() in ('yes','done','true') else 'open'}'><td>{safe(task['priority'])}</td><td><a href='/pages/{task['page_id']}'>{safe(task.get('url'))}</a></td><td>{check_label(task['check_type'])}</td><td>{safe(task['what_found'])}</td><td>{safe(task['recommendation'])}</td><td>{safe(task['status'])}</td><td>{safe(task['done'])}</td></tr>"
         for task in tasks
     )
     return html_page(
@@ -1272,7 +1387,8 @@ def task_board(run_id: int):
         <h1>Recurring Task Board</h1>
         <p><a href='/runs/{run_id}'>Back to run</a></p>
         <div class='section'>
-          <table><tr><th>Priority</th><th>Page</th><th>Check</th><th>What Found</th><th>Recommendation</th><th>Status</th><th>Done</th></tr>{rows}</table>
+          {filter_bar('tasks', TASK_FILTERS)}
+          <table id='tasks'><tr><th>Priority</th><th>Page</th><th>Check</th><th>What Found</th><th>Recommendation</th><th>Status</th><th>Done</th></tr>{rows}</table>
         </div>
         """,
     )
