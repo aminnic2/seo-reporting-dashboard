@@ -206,6 +206,7 @@ def _persist_payload(payload: IngestPayload) -> tuple[int, int, int]:
 
         page_count = 0
         task_count = 0
+        incoming_index = build_incoming_index(pg.model_dump() for pg in payload.pages)
         for page in payload.pages:
             page_dict = page.model_dump()
             page_id = insert_page(conn, run_id, page_dict)
@@ -214,7 +215,10 @@ def _persist_payload(payload: IngestPayload) -> tuple[int, int, int]:
             insert_snapshot(conn, page_id, visible_text, raw_html)
             insert_links(conn, page_id, page.internal_links)
             insert_images(conn, page_id, page.images)
-            task_count += compute_and_insert_checks(conn, run_id, page_id, page_dict, visible_text, raw_html, keyword_rows, project_context)
+            task_count += compute_and_insert_checks(
+                conn, run_id, page_id, page_dict, visible_text, raw_html, keyword_rows, project_context,
+                incoming_links=incoming_index.get(_norm_url(page_dict.get("url")), []),
+            )
             page_count += 1
 
         update_summary(conn, run_id)
@@ -299,6 +303,7 @@ async def _run_crawl_job(run_id: int, req: CrawlRequest) -> None:
         keyword_rows = [keyword_row_to_dict(r) for r in req.keyword_data]
         project_context = req.project.model_dump()
 
+        incoming_index = build_incoming_index(pages_raw)
         with connect(DB_PATH) as conn:
             for p in pages_raw:
                 page = PageIn(**{k: v for k, v in p.items() if k in page_fields})
@@ -310,7 +315,8 @@ async def _run_crawl_job(run_id: int, req: CrawlRequest) -> None:
                 insert_links(conn, page_id, page.internal_links)
                 insert_images(conn, page_id, page.images)
                 compute_and_insert_checks(
-                    conn, run_id, page_id, page_dict, visible_text, raw_html, keyword_rows, project_context
+                    conn, run_id, page_id, page_dict, visible_text, raw_html, keyword_rows, project_context,
+                    incoming_links=incoming_index.get(_norm_url(page_dict.get("url")), []),
                 )
             update_summary(conn, run_id)
             conn.execute(
@@ -344,8 +350,15 @@ def upsert_project(conn, project: ProjectIn) -> int:
 
 
 def get_previous_run_id(conn, project_id: int) -> int | None:
+    """Most recent COMPLETED run for this project (so comparison never links to a
+    still-running or errored run, which would leave Previous/Change empty)."""
     row = conn.execute(
-        "SELECT id FROM runs WHERE project_id = ? ORDER BY id DESC LIMIT 1",
+        """
+        SELECT r.id FROM runs r
+        WHERE r.project_id = ? AND r.status = 'complete'
+          AND EXISTS (SELECT 1 FROM pages p WHERE p.run_id = r.id)
+        ORDER BY r.id DESC LIMIT 1
+        """,
         (project_id,),
     ).fetchone()
     return int(row["id"]) if row else None
@@ -531,26 +544,69 @@ def page_is_broken(page: dict[str, Any]) -> bool:
     return bool(page.get("is_broken")) or bool(status and status >= 400)
 
 
-def internal_anchor_check(page: dict[str, Any], keyword: str) -> tuple[str, str, str]:
-    links = page.get("internal_links") or []
-    if not links:
-        return "Needs Work", "0 internal links or anchors were provided for this page.", "Add internal links using descriptive anchors related to the recommended keyword."
-    anchors = [str(link.get("anchor_text") or "").strip() for link in links if str(link.get("anchor_text") or "").strip()]
-    if not anchors:
-        return "Needs Work", f"{len(links)} internal links were provided, but anchor text was empty.", "Add descriptive anchor text for internal links."
-    if keyword and keyword != "Keyword Gap":
-        keyword_tokens = set(meaningful_words(keyword))
-        anchor_tokens = set(meaningful_words(" ".join(anchors)))
-        if keyword_tokens and keyword_tokens & anchor_tokens:
-            return "Healthy", f"{len(links)} internal link(s) were checked. Anchor text is related to {keyword}.", "Keep internal anchors descriptive and natural."
-        return "Needs Work", f"{len(links)} internal link(s) were checked, but anchors do not clearly support {keyword}.", "Add internal links from related pages using anchor text close to the target keyword."
-    return "Keyword Gap", f"{len(links)} internal link(s) were checked, but no confirmed target keyword was assigned.", "Assign a keyword first, then align internal anchor text."
+def _norm_url(u: Any) -> str:
+    """Normalize a URL for matching link targets to page URLs."""
+    s = str(u or "").split("#")[0].split("?")[0].strip().lower()
+    if len(s) > 1 and s.endswith("/"):
+        s = s[:-1]
+    return s
 
 
-def text_relevance_check(visible_text: str, page: dict[str, Any], project_context: dict[str, Any]) -> tuple[str, str, str]:
+def build_incoming_index(pages: Any) -> dict[str, list[dict[str, Any]]]:
+    """Map each page URL -> list of {from, anchor} incoming INTERNAL links across the run."""
+    index: dict[str, list[dict[str, Any]]] = {}
+    for pg in pages:
+        src = pg.get("url")
+        for link in (pg.get("internal_links") or []):
+            if not link.get("is_internal", True):
+                continue
+            target = _norm_url(link.get("target_url"))
+            if not target:
+                continue
+            index.setdefault(target, []).append({"from": src, "anchor": link.get("anchor_text")})
+    return index
+
+
+def internal_anchor_check(page: dict[str, Any], keyword: str, incoming: list[dict[str, Any]] | None = None) -> tuple[str, str, str]:
+    """Evidence-rich internal-link check against the CURRENT keyword.
+    Shows outgoing links, incoming links, sample anchor texts, and how many support the keyword."""
+    incoming = incoming or []
+    out_links = page.get("internal_links") or []
+    out_internal = [l for l in out_links if l.get("is_internal", True)]
+    out_count = len(out_internal)
+    in_count = len(incoming)
+    in_anchors = [str(i.get("anchor") or "").strip() for i in incoming if str(i.get("anchor") or "").strip()]
+    out_anchors = [str(l.get("anchor_text") or "").strip() for l in out_internal if str(l.get("anchor_text") or "").strip()]
+    sample = list(dict.fromkeys(in_anchors)) or list(dict.fromkeys(out_anchors))
+    sample = sample[:5]
+
+    has_kw = bool(keyword) and keyword not in ("Not Available", "Keyword Gap")
+    kw_tokens = set(meaningful_words(keyword)) if has_kw else set()
+    supporting = 0
+    if kw_tokens:
+        for a in in_anchors + out_anchors:
+            if kw_tokens & set(meaningful_words(a)):
+                supporting += 1
+
+    detail = f"{out_count} outgoing internal link(s) on this page; {in_count} internal link(s) point to this page."
+    if sample:
+        detail += " Anchor texts include: " + ", ".join(f"“{a}”" for a in sample) + "."
+    if has_kw:
+        detail += f" {supporting} anchor(s) support the current keyword “{keyword}”."
+
+    if in_count == 0 and out_count == 0:
+        return "Needs Work", detail, "Add internal links to and from this page using descriptive anchors related to the current keyword."
+    if not has_kw:
+        return "Needs Work", detail, "Assign a clear focus keyword, then align internal anchor text to it."
+    if supporting == 0:
+        return "Needs Work", detail, f"Add internal links whose anchor text includes “{keyword}” so this page's topic is reinforced."
+    return "Healthy", detail, "Keep internal anchors descriptive and aligned with the current keyword."
+
+
+def text_relevance_check(visible_text: str, page: dict[str, Any], project_context: dict[str, Any], keyword: str = "") -> tuple[str, str, str]:
     word_total = len(meaningful_words(visible_text))
     if word_total == 0:
-        return "Skipped / Not Available", "No visible page text was provided for relevance checking.", "Send full visible_text from n8n so the dashboard can check relevance."
+        return "Skipped / Not Available", "No visible page text was available for relevance checking.", "Ensure the page returns crawlable text so relevance can be checked."
     context_parts: list[str] = []
     for key in ["website_niche", "target_market", "target_language", "description", "concept", "website_type"]:
         value = project_context.get(key)
@@ -560,15 +616,28 @@ def text_relevance_check(visible_text: str, page: dict[str, Any], project_contex
         values = project_context.get(key) or []
         if isinstance(values, list):
             context_parts.extend(str(value) for value in values)
-    context_terms = set(meaningful_words(" ".join(context_parts)))
+    expected = set(meaningful_words(" ".join(context_parts)))
+    if keyword and keyword not in ("Not Available", "Keyword Gap"):
+        expected |= set(meaningful_words(keyword))
     page_terms = set(meaningful_words(visible_text + " " + str(page.get("title") or "") + " " + str(page.get("h1") or "")))
-    matches = sorted(context_terms & page_terms)
-    if len(matches) >= 2:
-        return "Healthy", f"Page text matches the provided input through: {', '.join(matches[:8])}.", "Keep content aligned with the website niche, market, language, description, concept, and page intent."
-    return "Needs Work", "Page text needs review against the provided website niche, target market, language, description, concept, and type.", "Add page copy that clearly matches the initial business input and page intent."
+    matched = sorted(expected & page_terms)
+    missing = sorted(expected - page_terms)
+    lang = str(project_context.get("target_language") or "").strip()
+
+    detail = f"Matched {len(matched)} expected term(s)"
+    detail += (": " + ", ".join(matched[:8]) + "." if matched else " from the business input.")
+    if missing:
+        detail += " Missing expected terms: " + ", ".join(missing[:6]) + "."
+    if lang:
+        detail += f" Target language: {lang}."
+
+    kw_ok = (not keyword) or keyword in ("Not Available", "Keyword Gap") or bool(set(meaningful_words(keyword)) & page_terms)
+    if len(matched) >= 2 and kw_ok:
+        return "Healthy", detail, "Keep content aligned with the website niche, market, language, description, concept, and current keyword."
+    return "Needs Work", detail, "Add page copy that clearly matches the business input (niche, market, language, concept) and the current keyword."
 
 
-def compute_and_insert_checks(conn, run_id: int, page_id: int, page: dict[str, Any], visible_text: str, raw_html: str, keyword_rows: list[dict[str, Any]], project_context: dict[str, Any]) -> int:
+def compute_and_insert_checks(conn, run_id: int, page_id: int, page: dict[str, Any], visible_text: str, raw_html: str, keyword_rows: list[dict[str, Any]], project_context: dict[str, Any], incoming_links: list[dict[str, Any]] | None = None) -> int:
     created_tasks = 0
     checks = []
 
@@ -625,11 +694,11 @@ def compute_and_insert_checks(conn, run_id: int, page_id: int, page: dict[str, A
     ratio = text_html_ratio(visible_text, raw_html)
     checks.append(("text_html_ratio", ratio, status_from_ratio(ratio), f"Text to HTML ratio is {ratio if ratio is not None else 'Not Available'}%.", "Reduce unnecessary markup or add useful visible content where appropriate."))
 
-    schema_check_status, schema_detail = schema_status(raw_html)
-    checks.append(("rich_snippets", None, schema_check_status, schema_detail, "Add relevant structured data such as Product, BreadcrumbList, Article, or Organization where appropriate."))
+    schema_check_status, schema_detail, schema_rec = schema_status(raw_html, page)
+    checks.append(("rich_snippets", None, schema_check_status, schema_detail, schema_rec))
 
-    mobile_check_status, mobile_detail = mobile_status(raw_html)
-    checks.append(("mobile_friendliness", None, mobile_check_status, mobile_detail, "Add viewport and responsive image support where missing."))
+    mobile_check_status, mobile_detail, mobile_rec = mobile_status(raw_html, page)
+    checks.append(("mobile_friendliness", None, mobile_check_status, mobile_detail, mobile_rec))
 
     keyword_pick = select_keyword(
         page | {"visible_text": visible_text},
@@ -673,48 +742,69 @@ def compute_and_insert_checks(conn, run_id: int, page_id: int, page: dict[str, A
         better_rec = "Keep the current keyword. Add keyword research later if you want volume-backed alternatives."
     checks.append(("better_keyword_suggestion", None, better_status, better_detail, better_rec))
 
-    # 3) Keyword density on the FINAL target keyword (better if recommended, else current)
-    density = keyword_density(visible_text, final_keyword)
+    # Checks 3-6 are judged against the CURRENT optimized keyword (what the page is
+    # actually built for) — NOT the advisory "better keyword" suggestion.
+    analysis_keyword = current_keyword if (current_keyword and current_keyword != "Not Available") else ""
+    kw_display = analysis_keyword or "the page's keyword"
+
+    # 3) Keyword density on the CURRENT keyword
+    density = keyword_density(visible_text, analysis_keyword)
     low_text_warning = ""
     if density["word_count"] and density["word_count"] < 50:
         low_text_warning = " Only a small amount of page text was available, so this is approximate."
-    if density["occurrences"] is None or not density["word_count"]:
+    if not analysis_keyword or density["occurrences"] is None or not density["word_count"]:
         density_status = "Skipped / Not Available"
-        density_detail = "Keyword density was skipped (no target keyword, or no readable text on this page)."
+        density_detail = "Keyword density was skipped (no clear current keyword, or no readable text on this page)."
     else:
         if density.get("match_type") == "token_coverage":
             density_detail = (
-                f"The exact phrase “{final_keyword}” was not found, but its terms appear "
+                f"The exact phrase “{analysis_keyword}” was not found, but its terms appear "
                 f"{density['occurrences']} time(s) in {density['word_count']} meaningful words.{low_text_warning}"
             )
         else:
-            density_detail = f"“{final_keyword}” appears {density['occurrences']} time(s) in {density['word_count']} meaningful words.{low_text_warning}"
+            density_detail = f"“{analysis_keyword}” appears {density['occurrences']} time(s) in {density['word_count']} meaningful words.{low_text_warning}"
         density_status = "Healthy" if (density["density"] is not None and 0.5 <= density["density"] <= 2.5) else "Needs Work"
-    checks.append(("keyword_density", density["density"], density_status, density_detail, f"Use “{final_keyword}” naturally in headings, opening copy, body text, anchors, and image text."))
+    checks.append(("keyword_density", density["density"], density_status, density_detail, f"Use “{kw_display}” naturally in headings, opening copy, body text, anchors, and image text."))
 
-    # 4) Internal linking / anchors vs the final keyword
-    anchor_status, anchor_detail, anchor_rec = internal_anchor_check(page, final_keyword)
+    # 4) Internal linking / anchors vs the CURRENT keyword (with incoming-link evidence)
+    anchor_status, anchor_detail, anchor_rec = internal_anchor_check(page, analysis_keyword, incoming_links)
     checks.append(("internal_linking_anchors", None, anchor_status, anchor_detail, anchor_rec))
 
-    # 5) Image alt / title vs the final keyword
-    image_status, image_detail, _, _ = image_alt_status(page.get("images") or [])
-    image_kw_note = ""
-    if final_keyword and final_keyword != "Not Available":
-        imgs = page.get("images") or []
-        kw_tokens = set(meaningful_words(final_keyword))
-        relevant = sum(1 for im in imgs if kw_tokens & set(meaningful_words(str(im.get("alt") or "") + " " + str(im.get("title") or ""))))
-        image_kw_note = f" {relevant} image(s) mention the target keyword in alt/title text."
-    checks.append((
-        "image_alt_title", None, image_status, image_detail + image_kw_note,
-        f"Add descriptive image alt text; include “{final_keyword}” only where it accurately describes the image.",
-    ))
+    # 5) Image alt / title vs the CURRENT keyword
+    imgs = page.get("images") or []
+    img_total = len(imgs)
+    missing_alt = sum(1 for im in imgs if not str(im.get("alt") or "").strip())
+    kw_tokens = set(meaningful_words(analysis_keyword)) if analysis_keyword else set()
+    kw_imgs = 0
+    examples: list[str] = []
+    for im in imgs:
+        alt_title = (str(im.get("alt") or "") + " " + str(im.get("title") or "")).strip()
+        if kw_tokens and kw_tokens & set(meaningful_words(alt_title)):
+            kw_imgs += 1
+        alt_val = str(im.get("alt") or "").strip()
+        if alt_val and len(examples) < 3:
+            examples.append(alt_val[:60])
+    if img_total == 0:
+        image_status = "Skipped / Not Available"
+        image_detail = "No images were found on this page."
+        image_rec = "No image action needed for this page."
+    else:
+        image_detail = f"{img_total} image(s) checked; {missing_alt} missing alt text."
+        if analysis_keyword:
+            image_detail += f" {kw_imgs} image(s) mention the current keyword “{analysis_keyword}” in alt/title."
+        if examples:
+            image_detail += " Example alt text: " + "; ".join(f"“{e}”" for e in examples) + "."
+        image_status = "Healthy" if missing_alt == 0 else "Needs Work"
+        image_rec = (f"Add descriptive alt text to the {missing_alt} image(s) missing it" if missing_alt else "Alt text coverage looks complete")
+        image_rec += (f"; include “{analysis_keyword}” only where it accurately describes the image." if analysis_keyword else ".")
+    checks.append(("image_alt_title", None, image_status, image_detail, image_rec))
 
-    # 6) Text relevance to the initial business input
-    relevance_status, relevance_detail, relevance_rec = text_relevance_check(visible_text, page, project_context)
+    # 6) Text relevance to the business input AND the current keyword
+    relevance_status, relevance_detail, relevance_rec = text_relevance_check(visible_text, page, project_context, analysis_keyword)
     checks.append(("text_relevance_input", None, relevance_status, relevance_detail, relevance_rec))
 
     for check_type, score, status, detail, recommendation in checks:
-        previous_value, change = previous_check(conn, run_id, page.get("url"), check_type, score)
+        previous_value, change = previous_check(conn, run_id, page.get("url"), check_type, score, status)
         conn.execute(
             """
             INSERT INTO checks (
@@ -763,14 +853,36 @@ def compute_and_insert_checks(conn, run_id: int, page_id: int, page: dict[str, A
     return created_tasks
 
 
-def previous_check(conn, run_id: int, url: str | None, check_type: str, score: float | None) -> tuple[str, str]:
+# Direction of "better" for numeric checks, so a change is labelled correctly
+# (e.g. a LOWER LCP is an improvement, a HIGHER readability score is an improvement).
+_HIGHER_IS_BETTER = {"readability_score", "keyword_density", "text_html_ratio", "page_performance_speed"}
+_LOWER_IS_BETTER = {"page_core_web_vitals_lcp", "page_core_web_vitals_tbt", "page_core_web_vitals_cls"}
+
+
+def _health_rank(status: Any) -> int | None:
+    """Health order for comparison: Critical(0) < Needs Work(1) < Healthy(2).
+    Returns None for Skipped / Not Available (not meaningfully comparable)."""
+    s = str(status or "").strip()
+    if s in ("Critical", "Broken"):
+        return 0
+    if s in ("Needs Work", "Keyword Gap", "Not Indexable", "Redirect"):
+        return 1
+    if s == "Healthy":
+        return 2
+    return None
+
+
+def previous_check(conn, run_id: int, url: str | None, check_type: str, score: float | None, status: str | None = None) -> tuple[str, str]:
+    """Compare this check to the same check on the previous COMPLETED run for the site.
+    Returns (previous_value_to_display, change_label). Works for numeric checks
+    (direction-aware) and status-only checks (severity-based)."""
     row = conn.execute("SELECT previous_run_id FROM runs WHERE id = ?", (run_id,)).fetchone()
     previous_run_id = row["previous_run_id"] if row else None
     if not previous_run_id or not url:
         return "Not Available", "First run"
     prev = conn.execute(
         """
-        SELECT c.score_numeric, c.status
+        SELECT c.score_numeric, c.status, c.score_label
         FROM checks c
         JOIN pages p ON p.id = c.page_id
         WHERE p.run_id = ? AND p.url = ? AND c.check_type = ?
@@ -779,16 +891,32 @@ def previous_check(conn, run_id: int, url: str | None, check_type: str, score: f
         (previous_run_id, url, check_type),
     ).fetchone()
     if not prev:
-        return "Not Available", "First page run"
-    previous_score = prev["score_numeric"]
-    if score is None or previous_score is None:
-        return str(previous_score if previous_score is not None else prev["status"]), "Not Available"
-    delta = round(score - previous_score, 2)
-    if delta > 0:
-        return str(previous_score), f"Improved by {delta}"
-    if delta < 0:
-        return str(previous_score), f"Declined by {abs(delta)}"
-    return str(previous_score), "No change"
+        return "Not Available", "New"
+    prev_score = prev["score_numeric"]
+    prev_status = prev["status"]
+    prev_label = prev["score_label"]
+    prev_display = prev_label if (prev_label and prev_label != "Not Available") else (
+        str(prev_score) if prev_score is not None else (prev_status or "Not Available")
+    )
+
+    # Numeric, direction-aware comparison when both runs have a real number.
+    if score is not None and prev_score is not None and (check_type in _HIGHER_IS_BETTER or check_type in _LOWER_IS_BETTER):
+        delta = round(score - prev_score, 2)
+        if delta == 0:
+            return prev_display, "Same"
+        improved = (delta > 0) if check_type in _HIGHER_IS_BETTER else (delta < 0)
+        return prev_display, f"{'Improved' if improved else 'Declined'} by {abs(delta)}"
+
+    # Otherwise compare by health (Critical < Needs Work < Healthy; higher is better).
+    pr = _health_rank(prev_status)
+    cr = _health_rank(status)
+    if pr is None or cr is None:  # Skipped / Not Available on either side
+        return prev_display, "Same" if str(prev_status) == str(status) else "Not comparable"
+    if cr > pr:
+        return prev_display, "Resolved" if str(status) == "Healthy" else "Improved"
+    if cr < pr:
+        return prev_display, "New issue" if str(prev_status) == "Healthy" else "Declined"
+    return prev_display, "Same"
 
 
 def update_summary(conn, run_id: int) -> None:

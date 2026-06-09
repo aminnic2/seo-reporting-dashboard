@@ -1,5 +1,6 @@
 import hashlib
 import html
+import json
 import re
 from collections import Counter
 from typing import Any
@@ -357,27 +358,168 @@ def keyword_density(visible_text: str, keyword: str) -> dict[str, Any]:
     }
 
 
-def schema_status(raw_html: str | None) -> tuple[str, str]:
-    if not raw_html:
-        return "Skipped / Not Available", "Raw HTML not available."
-    html_l = raw_html.lower()
-    found = "application/ld+json" in html_l or "itemscope" in html_l
-    if found:
-        return "Healthy", "Structured data markup was detected."
-    return "Needs Work", "No JSON-LD or microdata was detected."
+def infer_page_kind(page: dict[str, Any] | None) -> str:
+    """Best-effort page kind for schema/mobile recommendations: home/product/article/page."""
+    url = str((page or {}).get("url") or "").lower()
+    try:
+        from urllib.parse import urlparse
+
+        path = urlparse(url).path.strip("/")
+    except Exception:
+        path = url
+    if path in ("", "index", "home"):
+        return "home"
+    if re.search(r"/(produkt|product|shop|p)/|/produkte/|/products/", url):
+        return "product"
+    if re.search(r"/(blog|magazin|news|article|artikel|ratgeber|journal)/", url):
+        return "article"
+    # topic-based fallback: known product groups => product detail/category page
+    if detect_topic(page or {}) in {"ring", "earring", "necklace", "bracelet"}:
+        return "product"
+    return "page"
 
 
-def mobile_status(raw_html: str | None) -> tuple[str, str]:
+def detect_schema_types(raw_html: str | None) -> list[str]:
+    """Return the distinct schema.org @type values found in JSON-LD + microdata."""
     if not raw_html:
-        return "Skipped / Not Available", "Raw HTML not available."
-    html_l = raw_html.lower()
-    viewport = "name=\"viewport\"" in html_l or "name='viewport'" in html_l
-    responsive_images = "srcset" in html_l or "sizes=" in html_l
-    if viewport and responsive_images:
-        return "Healthy", "Viewport and responsive image hints were detected."
-    if viewport:
-        return "Needs Work", "Viewport exists, but responsive image hints were not detected."
-    return "Critical", "Mobile viewport tag was not detected."
+        return []
+    types: list[str] = []
+
+    def _add(value: Any) -> None:
+        if isinstance(value, str):
+            name = value.rsplit("/", 1)[-1].strip()
+            if name and name not in types:
+                types.append(name)
+        elif isinstance(value, list):
+            for item in value:
+                _add(item)
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, dict):
+            if "@type" in node:
+                _add(node["@type"])
+            for val in node.values():
+                _walk(val)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    # JSON-LD blocks
+    for block in re.findall(
+        r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>([\s\S]*?)</script>', raw_html, re.I
+    ):
+        try:
+            _walk(json.loads(block.strip()))
+        except Exception:
+            for m in re.findall(r'"@type"\s*:\s*"([^"]+)"', block):
+                _add(m)
+    # Microdata
+    for m in re.findall(r'itemtype\s*=\s*["\']https?://schema\.org/([A-Za-z]+)["\']', raw_html, re.I):
+        _add(m)
+    return types
+
+
+def schema_status(raw_html: str | None, page: dict[str, Any] | None = None) -> tuple[str, str, str]:
+    """(status, what_we_found, recommendation) based on the schema types actually present."""
+    if not raw_html:
+        return "Skipped / Not Available", "Raw HTML was not available to inspect for structured data.", "Re-crawl this page so structured data can be checked."
+    types = detect_schema_types(raw_html)
+    kind = infer_page_kind(page)
+    has = {t.lower() for t in types}
+
+    recs: list[str] = []
+    if "breadcrumblist" in has:
+        recs.append("BreadcrumbList schema is present — keep it.")
+    if kind == "product":
+        if "product" in has:
+            recs.append("Product schema is present — keep it complete (name, image, offers, price, availability, brand).")
+        else:
+            recs.append("Add Product schema with name, image, offers, price, availability, and brand.")
+    elif kind == "article":
+        if has & {"article", "blogposting", "newsarticle"}:
+            recs.append("Article schema is present — keep it.")
+        else:
+            recs.append("Add Article schema where appropriate (headline, author, datePublished, image).")
+    elif kind == "home":
+        if has & {"organization", "website", "localbusiness"}:
+            recs.append("Organization/WebSite schema is present — keep it.")
+        else:
+            recs.append("Add Organization schema on the homepage / site-wide layout (name, logo, url, sameAs).")
+
+    if types:
+        detail = "Detected structured data: " + ", ".join(types) + "."
+        if not recs:
+            recs.append("Structured data is present — keep it accurate and aligned with the page content.")
+        # Healthy when the page-type's expected schema is present; otherwise advisory.
+        expected_present = (
+            (kind == "product" and "product" in has)
+            or (kind == "article" and bool(has & {"article", "blogposting", "newsarticle"}))
+            or (kind == "home" and bool(has & {"organization", "website", "localbusiness"}))
+            or (kind == "page")
+        )
+        status = "Healthy" if expected_present else "Needs Work"
+    else:
+        detail = "No structured data (JSON-LD or microdata) was detected in the crawled HTML."
+        if not recs:
+            recs.append("Add relevant schema.org structured data for this page type.")
+        status = "Needs Work"
+    return status, detail, " ".join(recs)
+
+
+def mobile_status(raw_html: str | None, page: dict[str, Any] | None = None) -> tuple[str, str, str]:
+    """(status, what_we_found, recommendation) from real viewport + responsive-image evidence."""
+    if not raw_html:
+        return "Skipped / Not Available", "Raw HTML was not available to inspect mobile basics.", "Re-crawl this page so mobile basics can be checked."
+    vp = re.search(r'<meta[^>]+name=["\']viewport["\'][^>]*>', raw_html, re.I)
+    vp_content = ""
+    if vp:
+        cm = re.search(r'content\s*=\s*["\']([^"\']+)["\']', vp.group(0), re.I)
+        vp_content = (cm.group(1).strip() if cm else "")
+    img_tags = re.findall(r"<img\b[^>]*>", raw_html, re.I)
+    total_imgs = len(img_tags)
+    srcset_imgs = sum(1 for t in img_tags if re.search(r"\ssrcset\s*=", t, re.I))
+    has_picture = bool(re.search(r"<picture\b", raw_html, re.I))
+    non_responsive = max(0, total_imgs - srcset_imgs)
+
+    parts: list[str] = []
+    if vp:
+        parts.append(f"Viewport meta detected: {vp_content or 'present'}.")
+    else:
+        parts.append("No viewport meta tag detected.")
+    if total_imgs:
+        bits = [f"{srcset_imgs} of {total_imgs} images use srcset"]
+        if has_picture:
+            bits.append("<picture> element used")
+        parts.append(" ".join(bits) + ".")
+        if non_responsive and not has_picture:
+            _img_word = "image" if non_responsive == 1 else "images"
+            parts.append(f"{non_responsive} {_img_word} do not expose responsive hints in raw HTML.")
+    else:
+        parts.append("No images found on this page.")
+
+    perf = (page or {}).get("performance_score")
+    try:
+        perf = float(perf) if perf is not None else None
+    except (TypeError, ValueError):
+        perf = None
+
+    recs: list[str] = []
+    if not vp:
+        recs.append("Add a viewport meta tag (width=device-width, initial-scale=1).")
+    if total_imgs and srcset_imgs == 0 and not has_picture:
+        recs.append("Use srcset/sizes or <picture> for responsive images.")
+    if perf is not None and perf < 50:
+        recs.append("Mobile HTML basics aside, mobile performance still needs work based on PageSpeed.")
+    if not recs:
+        recs.append("Mobile basics are present — keep monitoring mobile performance through PageSpeed.")
+
+    if not vp:
+        status = "Critical"
+    elif (total_imgs and srcset_imgs == 0 and not has_picture) or (perf is not None and perf < 50):
+        status = "Needs Work"
+    else:
+        status = "Healthy"
+    return status, " ".join(parts), " ".join(recs)
 
 
 def image_alt_status(images: list[dict[str, Any]]) -> tuple[str, str, int, int]:
