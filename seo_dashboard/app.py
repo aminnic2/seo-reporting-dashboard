@@ -5,9 +5,11 @@ from html import escape
 from pathlib import Path
 from typing import Any
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse
+from fastapi import BackgroundTasks, FastAPI, Form, HTTPException, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel, Field
+
+from . import auth
 
 from .calculations import (
     CALCULATION_VERSION,
@@ -32,42 +34,42 @@ DB_PATH = Path(os.environ.get("SEO_DASHBOARD_DB", str(DEFAULT_DB_PATH)))
 app = FastAPI(title="SEO Dashboard", version="0.1.0")
 
 
-# --- Optional password protection for the viewer pages -----------------------
-# Set DASHBOARD_PASSWORD (and optionally DASHBOARD_USER) to require Basic Auth on
-# the HTML pages. Left unset locally => no auth (unchanged behaviour). The API
-# endpoints n8n calls (/crawl, /ingest, /healthz) stay open so automation works.
-import base64
-import secrets
-
-DASHBOARD_USER = os.environ.get("DASHBOARD_USER", "director")
-DASHBOARD_PASSWORD = os.environ.get("DASHBOARD_PASSWORD", "")
-# Public base URL used for share/redirect links (e.g. https://your-dashboard-host.example.com).
-# When unset, links fall back to the host the request came in on. Set this on the
-# server so links stay correct even if the app is reached via an internal address.
+# --- Authentication -----------------------------------------------------------
+# Session-cookie login backed by the users/sessions tables (see auth.py). The API
+# endpoints n8n calls (/crawl, /ingest, /healthz) and the login pages stay open.
 DASHBOARD_BASE_URL = os.environ.get("DASHBOARD_BASE_URL", "").rstrip("/")
-_AUTH_EXEMPT = {"/healthz", "/crawl", "/ingest", "/docs", "/openapi.json", "/redoc"}
+# Paths that never require a logged-in user.
+_AUTH_EXEMPT_EXACT = {"/healthz", "/crawl", "/ingest", "/login", "/logout", "/docs", "/openapi.json", "/redoc"}
+_AUTH_EXEMPT_PREFIX = ("/static/",)
+
+
+def _is_exempt(path: str) -> bool:
+    return path in _AUTH_EXEMPT_EXACT or any(path.startswith(p) for p in _AUTH_EXEMPT_PREFIX)
 
 
 @app.middleware("http")
-async def _basic_auth(request: Request, call_next):
-    if DASHBOARD_PASSWORD and request.url.path not in _AUTH_EXEMPT:
-        header = request.headers.get("authorization", "")
-        ok = False
-        if header.startswith("Basic "):
-            try:
-                user, _, pw = base64.b64decode(header[6:]).decode("utf-8").partition(":")
-                ok = secrets.compare_digest(user, DASHBOARD_USER) and secrets.compare_digest(pw, DASHBOARD_PASSWORD)
-            except Exception:
-                ok = False
-        if not ok:
-            from fastapi.responses import Response
-
-            return Response(
-                "Authentication required.",
-                status_code=401,
-                headers={"WWW-Authenticate": 'Basic realm="SEO Dashboard"'},
-            )
+async def _session_auth(request: Request, call_next):
+    request.state.user = None
+    if _is_exempt(request.url.path):
+        return await call_next(request)
+    token = request.cookies.get(auth.SESSION_COOKIE)
+    user = None
+    if token:
+        try:
+            with connect(DB_PATH) as conn:
+                user = auth.get_session_user(conn, token)
+        except Exception:
+            user = None
+    if not user:
+        return RedirectResponse("/login", status_code=302)
+    request.state.user = user
     return await call_next(request)
+
+
+def public_base_url(request: Request) -> str:
+    """Base URL for share/redirect links. Prefers DASHBOARD_BASE_URL (the public
+    domain, e.g. https://your-dashboard-host.example.com); otherwise uses the request's own host."""
+    return DASHBOARD_BASE_URL or str(request.base_url).rstrip("/")
 
 
 def public_base_url(request: Request) -> str:
@@ -186,11 +188,76 @@ class IngestPayload(BaseModel):
 @app.on_event("startup")
 def startup() -> None:
     init_db(DB_PATH)
+    try:
+        auth.seed_admin(DB_PATH)
+    except Exception:
+        pass
 
 
 @app.get("/healthz")
 def healthz() -> dict[str, str]:
     return {"status": "ok"}
+
+
+# --- Login / logout ----------------------------------------------------------
+def login_page(error: str = "") -> str:
+    err_html = f"<p class='err'>{escape(error)}</p>" if error else ""
+    return f"""<!doctype html><html><head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1"><title>Sign in · SEO Dashboard</title>
+    <style>
+      body {{ font-family: Arial, sans-serif; background: #0f1220; color: #111; display: flex; min-height: 100vh; align-items: center; justify-content: center; margin: 0; }}
+      .card {{ background: #fff; padding: 32px; border-radius: 12px; width: 320px; box-shadow: 0 12px 40px rgba(0,0,0,.35); }}
+      h1 {{ font-size: 20px; margin: 0 0 4px; }}
+      p.sub {{ color: #666; font-size: 13px; margin: 0 0 20px; }}
+      label {{ display: block; font-size: 13px; margin: 12px 0 4px; }}
+      input {{ width: 100%; box-sizing: border-box; padding: 10px; border: 1px solid #ccc; border-radius: 6px; font-size: 14px; }}
+      button {{ width: 100%; margin-top: 18px; padding: 11px; border: 0; border-radius: 6px; background: #0b57d0; color: #fff; font-size: 15px; cursor: pointer; }}
+      button:hover {{ background: #0944a8; }}
+      .err {{ background: #fdecea; color: #b3261e; padding: 8px 10px; border-radius: 6px; font-size: 13px; margin: 0 0 8px; }}
+    </style></head><body>
+    <form class="card" method="post" action="/login">
+      <h1>SEO Dashboard</h1>
+      <p class="sub">Sign in to continue</p>
+      {err_html}
+      <label>Email or username</label>
+      <input name="email" autofocus autocomplete="username">
+      <label>Password</label>
+      <input name="password" type="password" autocomplete="current-password">
+      <button type="submit">Sign in</button>
+    </form></body></html>"""
+
+
+@app.get("/login", response_class=HTMLResponse)
+def login_form() -> HTMLResponse:
+    return HTMLResponse(login_page())
+
+
+@app.post("/login")
+def login_submit(email: str = Form(""), password: str = Form("")):
+    with connect(DB_PATH) as conn:
+        user = auth.get_user_by_login(conn, email)
+        if not user or not user.get("is_active") or not auth.verify_password(password, user.get("password_hash")):
+            return HTMLResponse(login_page("Invalid email or password."), status_code=401)
+        token = auth.create_session(conn, int(user["id"]))
+        conn.commit()
+    resp = RedirectResponse("/", status_code=303)
+    resp.set_cookie(
+        auth.SESSION_COOKIE, token, httponly=True, samesite="lax",
+        max_age=auth.SESSION_DAYS * 86400, secure=auth.COOKIE_SECURE, path="/",
+    )
+    return resp
+
+
+@app.get("/logout")
+def logout(request: Request):
+    token = request.cookies.get(auth.SESSION_COOKIE)
+    if token:
+        with connect(DB_PATH) as conn:
+            auth.delete_session(conn, token)
+            conn.commit()
+    resp = RedirectResponse("/login", status_code=303)
+    resp.delete_cookie(auth.SESSION_COOKIE, path="/")
+    return resp
 
 
 def _persist_payload(payload: IngestPayload) -> tuple[int, int, int]:
@@ -1265,7 +1332,9 @@ def html_page(title: str, body: str) -> HTMLResponse:
           <title>{title}</title>
           <style>
             body {{ font-family: Arial, sans-serif; margin: 0; color: #111; background: #f4f6f8; }}
-            header {{ background: #111; color: white; padding: 16px 28px; }}
+            header {{ background: #111; color: white; padding: 16px 28px; display: flex; justify-content: space-between; align-items: center; }}
+            header nav a {{ color: #cdd6e0; margin-left: 18px; text-decoration: none; font-size: 14px; }}
+            header nav a:hover {{ color: #fff; text-decoration: underline; }}
             main {{ padding: 24px 28px 48px; }}
             h1 {{ margin: 0 0 8px; }}
             h2 {{ margin-top: 28px; }}
@@ -1306,7 +1375,7 @@ def html_page(title: str, body: str) -> HTMLResponse:
             .tree .cnt {{ color: #666; font-size: 12px; }}
           </style>
         </head>
-        <body><header><strong>SEO Dashboard</strong></header><main>{body}</main>
+        <body><header><strong>SEO Dashboard</strong><nav><a href="/">Home</a><a href="/logout">Logout</a></nav></header><main>{body}</main>
         <script>
         // --- lightweight client-side filtering (chips) -----------------------
         function flt(id, val) {{
