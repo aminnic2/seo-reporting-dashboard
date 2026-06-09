@@ -25,7 +25,7 @@ from .calculations import (
     text_html_ratio,
 )
 from .crawler import crawl_site
-from .db import DEFAULT_DB_PATH, connect, init_db, row_to_dict, rows_to_dicts
+from .db import DEFAULT_DB_PATH, connect, init_db, insert_returning_id, row_to_dict, rows_to_dicts
 
 
 DB_PATH = Path(os.environ.get("SEO_DASHBOARD_DB", str(DEFAULT_DB_PATH)))
@@ -345,8 +345,7 @@ def upsert_project(conn, project: ProjectIn) -> int:
     row = conn.execute("SELECT id FROM projects WHERE domain = ?", (project.domain,)).fetchone()
     if row:
         return int(row["id"])
-    cur = conn.execute("INSERT INTO projects (name, domain) VALUES (?, ?)", (project.name, project.domain))
-    return int(cur.lastrowid)
+    return insert_returning_id(conn, "INSERT INTO projects (name, domain) VALUES (?, ?)", (project.name, project.domain))
 
 
 def get_previous_run_id(conn, project_id: int) -> int | None:
@@ -365,7 +364,8 @@ def get_previous_run_id(conn, project_id: int) -> int | None:
 
 
 def create_run(conn, project_id: int, previous_run_id: int | None, run: RunIn, site_health: SiteHealthIn | None = None) -> int:
-    cur = conn.execute(
+    return insert_returning_id(
+        conn,
         """
         INSERT INTO runs (
             external_run_id, project_id, started_at, completed_at, crawl_limit,
@@ -389,7 +389,6 @@ def create_run(conn, project_id: int, previous_run_id: int | None, run: RunIn, s
             CALCULATION_VERSION,
         ),
     )
-    return int(cur.lastrowid)
 
 
 def insert_keyword_data(conn, run_id: int, rows: list[KeywordRowIn]) -> None:
@@ -421,7 +420,8 @@ def insert_keyword_data(conn, run_id: int, rows: list[KeywordRowIn]) -> None:
 def insert_page(conn, run_id: int, page: dict[str, Any]) -> int:
     visible_text = clean_text(page.get("visible_text")) or clean_text(page.get("raw_html"))
     raw_html = page.get("raw_html") or ""
-    cur = conn.execute(
+    return insert_returning_id(
+        conn,
         """
         INSERT INTO pages (
             run_id, url, page_type, crawl_status, http_status, is_indexable,
@@ -444,7 +444,6 @@ def insert_page(conn, run_id: int, page: dict[str, Any]) -> int:
             page.get("h1"),
         ),
     )
-    return int(cur.lastrowid)
 
 
 def insert_snapshot(conn, page_id: int, visible_text: str, raw_html: str) -> None:
@@ -932,12 +931,22 @@ def update_summary(conn, run_id: int) -> None:
     rich_missing = sum(1 for row in rows if row["check_type"] == "rich_snippets" and row["status"] != "Healthy")
     conn.execute(
         """
-        INSERT OR REPLACE INTO run_summary (
+        INSERT INTO run_summary (
             run_id, total_pages, healthy_count, needs_work_count, critical_count,
             open_tasks, avg_readability_score, avg_text_html_ratio,
             mobile_critical_pages, rich_snippet_missing_pages
         )
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(run_id) DO UPDATE SET
+            total_pages=excluded.total_pages,
+            healthy_count=excluded.healthy_count,
+            needs_work_count=excluded.needs_work_count,
+            critical_count=excluded.critical_count,
+            open_tasks=excluded.open_tasks,
+            avg_readability_score=excluded.avg_readability_score,
+            avg_text_html_ratio=excluded.avg_text_html_ratio,
+            mobile_critical_pages=excluded.mobile_critical_pages,
+            rich_snippet_missing_pages=excluded.rich_snippet_missing_pages
         """,
         (
             run_id,
