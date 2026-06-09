@@ -1,10 +1,17 @@
 # n8n Payload Contract
 
+Backend base URL (production): **`https://your-dashboard-host.example.com`**
+(configurable via the `DASHBOARD_BASE_URL` env var on the host).
+
 n8n should send one POST request to:
 
 ```text
-POST /ingest
+POST https://your-dashboard-host.example.com/ingest
 ```
+
+> Note: Workflow 1 currently uses the full-site crawler endpoint
+> `POST https://your-dashboard-host.example.com/crawl` (Python crawls the whole site in the
+> background). `/ingest` remains available for sending pre-crawled evidence.
 
 ## Required shape
 

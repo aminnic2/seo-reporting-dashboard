@@ -41,6 +41,10 @@ import secrets
 
 DASHBOARD_USER = os.environ.get("DASHBOARD_USER", "director")
 DASHBOARD_PASSWORD = os.environ.get("DASHBOARD_PASSWORD", "")
+# Public base URL used for share/redirect links (e.g. https://your-dashboard-host.example.com).
+# When unset, links fall back to the host the request came in on. Set this on the
+# server so links stay correct even if the app is reached via an internal address.
+DASHBOARD_BASE_URL = os.environ.get("DASHBOARD_BASE_URL", "").rstrip("/")
 _AUTH_EXEMPT = {"/healthz", "/crawl", "/ingest", "/docs", "/openapi.json", "/redoc"}
 
 
@@ -64,6 +68,12 @@ async def _basic_auth(request: Request, call_next):
                 headers={"WWW-Authenticate": 'Basic realm="SEO Dashboard"'},
             )
     return await call_next(request)
+
+
+def public_base_url(request: Request) -> str:
+    """Base URL for share/redirect links. Prefers DASHBOARD_BASE_URL (the public
+    domain, e.g. https://your-dashboard-host.example.com); otherwise uses the request's own host."""
+    return DASHBOARD_BASE_URL or str(request.base_url).rstrip("/")
 
 
 class ProjectIn(BaseModel):
@@ -215,7 +225,7 @@ def _persist_payload(payload: IngestPayload) -> tuple[int, int, int]:
 @app.post("/ingest")
 def ingest(payload: IngestPayload, request: Request) -> dict[str, Any]:
     run_id, page_count, task_count = _persist_payload(payload)
-    base_url = str(request.base_url).rstrip("/")
+    base_url = public_base_url(request)
     return {
         "status": "ok",
         "run_db_id": run_id,
@@ -263,7 +273,7 @@ async def crawl(req: CrawlRequest, request: Request, background_tasks: Backgroun
         conn.commit()
 
     background_tasks.add_task(_run_crawl_job, run_id, req)
-    base_url = str(request.base_url).rstrip("/")
+    base_url = public_base_url(request)
     return {
         "status": "started",
         "run_db_id": run_id,
@@ -927,15 +937,6 @@ def filter_bar(table_id: str, options: list[tuple[str, str]]) -> str:
     return f"<div class='fbar' id='{table_id}-bar'>{buttons}</div>"
 
 
-def sortable_th(table_id: str, label: str, col: int, numeric: bool = False) -> str:
-    """Render a clickable column header that sorts the table by that column (toggles asc/desc)."""
-    js_num = "true" if numeric else "false"
-    return (
-        f"<th data-col='{col}' onclick=\"sortT('{table_id}',{col},{js_num})\">"
-        f"{escape(label)}<span class='arr'> ⇅</span></th>"
-    )
-
-
 def check_label(check_type: str | None) -> str:
     return CHECK_LABELS.get(str(check_type or ""), safe(check_type))
 
@@ -1156,10 +1157,21 @@ def html_page(title: str, body: str) -> HTMLResponse:
             th[data-col] {{ cursor: pointer; user-select: none; }}
             th[data-col]:hover {{ background: #333; }}
             .arr {{ opacity: 0.55; font-size: 11px; }}
+            .tree {{ background: white; border: 1px solid #ddd; padding: 14px 18px; margin: 18px 0; }}
+            .tree > summary {{ cursor: pointer; font-weight: 700; font-size: 15px; list-style: none; }}
+            .tree > summary::-webkit-details-marker {{ display: none; }}
+            .tree > summary::before {{ content: '\\25B8 '; }}
+            .tree[open] > summary::before {{ content: '\\25BE '; }}
+            .tree ul {{ list-style: none; margin: 8px 0 0; padding-left: 14px; }}
+            .tree li {{ margin: 4px 0; border-left: 1px solid #e3e3e3; padding-left: 12px; }}
+            .tree a {{ text-decoration: none; }}
+            .tree a:hover {{ text-decoration: underline; }}
+            .tree .cnt {{ color: #666; font-size: 12px; }}
           </style>
         </head>
         <body><header><strong>SEO Dashboard</strong></header><main>{body}</main>
         <script>
+        // --- lightweight client-side filtering (chips) -----------------------
         function flt(id, val) {{
           var t = document.getElementById(id); if (!t) return;
           var rows = t.querySelectorAll('tr.frow');
@@ -1170,30 +1182,82 @@ def html_page(title: str, body: str) -> HTMLResponse:
           var bar = document.getElementById(id + '-bar');
           if (bar) {{ var bs = bar.querySelectorAll('button'); for (var j = 0; j < bs.length; j++) {{ bs[j].className = (bs[j].getAttribute('data-v') === val) ? 'active' : ''; }} }}
         }}
-        function sortT(id, col, numeric) {{
-          var t = document.getElementById(id); if (!t) return;
-          var rows = Array.prototype.slice.call(t.querySelectorAll('tr.frow'));
+        // --- generic column sorting for EVERY table --------------------------
+        // Severity order: Critical -> Needs Work -> Healthy -> Skipped/Not Available.
+        var SEV = {{ 'critical':0, 'broken':0, 'needs work':1, 'keyword gap':1, 'not indexable':1, 'redirect':1, 'healthy':2, 'skipped / not available':3, 'not available':3, 'skipped':3 }};
+        // Priority order: High -> Medium -> Low.
+        var PRI = {{ 'high':0, 'critical':0, 'medium':1, 'needs work':1, 'low':2 }};
+        function _rank(map, v) {{ var k = (v || '').toLowerCase().trim(); return (k in map) ? map[k] : 99; }}
+        function _num(v) {{ var n = parseFloat(String(v).replace(/[^0-9.\\-]/g, '')); return isNaN(n) ? null : n; }}
+        function _headerCells(table) {{
+          for (var i = 0; i < table.rows.length; i++) {{
+            if (table.rows[i].cells[0] && table.rows[i].cells[0].tagName === 'TH') return table.rows[i].cells;
+          }}
+          return null;
+        }}
+        function _dataRows(table) {{
+          return Array.prototype.slice.call(table.rows).filter(function(r) {{ return r.cells.length && r.cells[0].tagName === 'TD'; }});
+        }}
+        function _detect(vals) {{
+          var ne = vals.filter(function(v) {{ return v !== ''; }});
+          if (!ne.length) return 'text';
+          if (ne.every(function(v) {{ return v.toLowerCase().trim() in SEV; }})) return 'sev';
+          if (ne.every(function(v) {{ return v.toLowerCase().trim() in PRI; }})) return 'pri';
+          var dates = ne.filter(function(v) {{ return /^\\d{{4}}-\\d{{2}}-\\d{{2}}/.test(v.trim()); }}).length;
+          if (dates / ne.length >= 0.6) return 'date';
+          var nums = ne.filter(function(v) {{ return _num(v) !== null; }}).length;
+          if (nums / ne.length >= 0.6) return 'num';
+          return 'text';
+        }}
+        function sortBy(table, col, th) {{
+          var rows = _dataRows(table);
           if (!rows.length) return;
-          var dir = (t.getAttribute('data-sc') === String(col) && t.getAttribute('data-sd') === 'desc') ? 'asc' : 'desc';
+          var vals = rows.map(function(r) {{ return (r.cells[col] ? r.cells[col].innerText : '').trim(); }});
+          var type = th.getAttribute('data-type') || _detect(vals);
+          var dir = (table.getAttribute('data-sc') === String(col) && table.getAttribute('data-sd') === 'asc') ? 'desc' : 'asc';
+          var mul = (dir === 'asc') ? 1 : -1;
           rows.sort(function(a, b) {{
-            var x = (a.children[col] ? a.children[col].innerText : '').trim();
-            var y = (b.children[col] ? b.children[col].innerText : '').trim();
-            if (numeric) {{
-              var nx = parseFloat(x.replace(/[^0-9.-]/g, '')); if (isNaN(nx)) nx = -1;
-              var ny = parseFloat(y.replace(/[^0-9.-]/g, '')); if (isNaN(ny)) ny = -1;
-              return dir === 'asc' ? nx - ny : ny - nx;
-            }}
-            return dir === 'asc' ? x.localeCompare(y) : y.localeCompare(x);
+            var x = (a.cells[col] ? a.cells[col].innerText : '').trim();
+            var y = (b.cells[col] ? b.cells[col].innerText : '').trim();
+            var r;
+            if (type === 'sev') r = _rank(SEV, x) - _rank(SEV, y);
+            else if (type === 'pri') r = _rank(PRI, x) - _rank(PRI, y);
+            else if (type === 'num') {{ var nx = _num(x), ny = _num(y); nx = (nx === null ? -Infinity : nx); ny = (ny === null ? -Infinity : ny); r = nx - ny; }}
+            else if (type === 'date') {{ r = (Date.parse(x.replace(' ', 'T')) || 0) - (Date.parse(y.replace(' ', 'T')) || 0); }}
+            else r = x.localeCompare(y, undefined, {{ numeric: true }});
+            return r === 0 ? 0 : r * mul;
           }});
           var parent = rows[0].parentNode;
           rows.forEach(function(r) {{ parent.appendChild(r); }});
-          t.setAttribute('data-sc', String(col)); t.setAttribute('data-sd', dir);
-          var ths = t.querySelectorAll('th[data-col]');
-          for (var i = 0; i < ths.length; i++) {{
-            var a = ths[i].querySelector('.arr');
-            if (a) a.textContent = (ths[i].getAttribute('data-col') === String(col)) ? (dir === 'asc' ? ' ▲' : ' ▼') : ' ⇅';
+          table.setAttribute('data-sc', String(col)); table.setAttribute('data-sd', dir);
+          var hc = _headerCells(table);
+          if (hc) {{ for (var i = 0; i < hc.length; i++) {{ var a = hc[i].querySelector('.arr'); if (a) a.textContent = (i === col) ? (dir === 'asc' ? ' ▲' : ' ▼') : ' ⇅'; }} }}
+        }}
+        function initSort() {{
+          var tables = document.querySelectorAll('table');
+          for (var t = 0; t < tables.length; t++) {{
+            (function(table) {{
+              var hc = _headerCells(table);
+              if (!hc) return;
+              for (var i = 0; i < hc.length; i++) {{
+                (function(th, idx) {{
+                  if (th.querySelector('.arr')) return;
+                  th.setAttribute('data-col', idx);
+                  var span = document.createElement('span'); span.className = 'arr'; span.textContent = ' ⇅'; th.appendChild(span);
+                  th.addEventListener('click', function() {{ sortBy(table, idx, th); }});
+                }})(hc[i], i);
+              }}
+            }})(tables[t]);
           }}
         }}
+        // --- deep-link filter: /runs/{{id}}/tasks#high pre-applies a chip filter
+        function applyHashFilter() {{
+          var h = (location.hash || '').replace('#', '');
+          if (!h) return;
+          var b = document.querySelector(".fbar button[data-v='" + h + "']");
+          if (b) b.click();
+        }}
+        document.addEventListener('DOMContentLoaded', function() {{ initSort(); applyHashFilter(); }});
         </script>
         </body></html>
         """
@@ -1258,10 +1322,10 @@ def run_overview(run_id: int):
 
     cards = f"""
     <div class="cards">
-      <div class="card {status_class(website_status)}"><strong>Overall Website Health</strong><span class="kpi">{safe(website_status)}</span><div class="small">Pages: {safe(summary.get('total_pages', 0))}</div></div>
+      <div id="website-health-card" class="card {status_class(website_status)}"><strong>Overall Website Health</strong><span class="kpi">{safe(website_status)}</span><div class="small">Pages: {safe(summary.get('total_pages', 0))}</div></div>
       <div class="card {status_class(page_health_status)}"><strong>Each Page Health</strong><span class="kpi">{safe(summary.get('total_pages', 0))}</span><div class="small">Crawled pages checked</div></div>
-      <div class="card {status_class(keyword_status)}"><strong>Keyword Check</strong><span class="kpi">{safe(keyword_status)}</span><div class="small">Keyword and image targeting</div></div>
-      <div class="card {status_class(readability_status)}"><strong>Readability</strong><span class="kpi">{safe(readability_status)}</span><div class="small">Content, ratio, schema, mobile</div></div>
+      <div id="keywords" class="card {status_class(keyword_status)}"><strong>Keyword Check</strong><span class="kpi">{safe(keyword_status)}</span><div class="small">Keyword and image targeting</div></div>
+      <div id="readability" class="card {status_class(readability_status)}"><strong>Readability</strong><span class="kpi">{safe(readability_status)}</span><div class="small">Content, ratio, schema, mobile</div></div>
     </div>
     """
 
@@ -1300,6 +1364,37 @@ def run_overview(run_id: int):
     else:
         banner = ""
 
+    # --- treeview navigation (counts + jump links) ---------------------------
+    crit_pages = sum(1 for p in pages if page_is_broken(p))
+    needs_pages = sum(1 for p in pages if not page_is_broken(p) and (page_is_redirect(p) or not p.get("is_indexable")))
+    healthy_pages = len(pages) - crit_pages - needs_pages
+    open_tasks_total = summary.get("open_tasks") or sum(task_counts.values())
+    tree = f"""
+    <details class='tree' open>
+      <summary>Run navigation</summary>
+      <ul>
+        <li><a href='#website-health'>Website Health</a> <span class='cnt'>({safe(website_status)})</span></li>
+        <li><a href='#pages' onclick="flt('pl','all')">Pages</a> <span class='cnt'>({len(pages)})</span>
+          <ul>
+            <li><a href='#pages' onclick="flt('pl','critical')">Critical pages</a> <span class='cnt'>({crit_pages})</span></li>
+            <li><a href='#pages' onclick="flt('pl','needswork')">Needs Work pages</a> <span class='cnt'>({needs_pages})</span></li>
+            <li><a href='#pages' onclick="flt('pl','healthy')">Healthy pages</a> <span class='cnt'>({healthy_pages})</span></li>
+          </ul>
+        </li>
+        <li><a href='#keywords'>Keyword Check</a> <span class='cnt'>({safe(keyword_status)})</span></li>
+        <li><a href='#readability'>Readability</a> <span class='cnt'>({safe(readability_status)})</span></li>
+        <li><a href='/runs/{run_id}/tasks'>Tasks</a> <span class='cnt'>({open_tasks_total} open)</span>
+          <ul>
+            <li><a href='/runs/{run_id}/tasks#open'>Open</a></li>
+            <li><a href='/runs/{run_id}/tasks#high'>High priority</a></li>
+            <li><a href='/runs/{run_id}/tasks#medium'>Medium priority</a></li>
+            <li><a href='/runs/{run_id}/tasks#low'>Low priority</a></li>
+          </ul>
+        </li>
+      </ul>
+    </details>
+    """
+
     return html_page(
         f"Run {run_id}",
         f"""
@@ -1307,16 +1402,17 @@ def run_overview(run_id: int):
         <p class='muted'>Run {safe(run_id)} · {safe(run['domain'])}</p>
         {banner}
         {cards}
+        {tree}
         <p><a href='/runs/{run_id}/tasks'>Open recurring task board</a></p>
-        <div class='section'>
+        <div id='website-health' class='section'>
           <div class='section-header'><h3>Overall Website Health</h3><span class='pill {status_class(website_status)}'>{safe(website_status)}</span></div>
           {filter_bar('wh', STATUS_FILTERS)}
           <table id='wh'><tr><th>Check</th><th>Status</th><th>Score / Value</th><th>What We Found</th><th>Recommendation</th><th>Previous</th><th>Change</th></tr>{website_table}</table>
         </div>
-        <div class='section'>
+        <div id='pages' class='section'>
           <div class='section-header'><h3>Page List</h3><span class='pill'>Click a URL for details</span></div>
           {filter_bar('pl', [("all", "All"), ("critical", "Critical"), ("needswork", "Needs Work"), ("healthy", "Healthy"), ("indexable", "Indexable"), ("notindexable", "Not indexable"), ("brokenredirect", "Broken/Redirect")])}
-          <table id='pl'><tr><th>URL</th>{sortable_th('pl', 'Page Type', 1)}{sortable_th('pl', 'HTTP', 2, True)}{sortable_th('pl', 'Indexable', 3)}{sortable_th('pl', 'Words', 4, True)}{sortable_th('pl', 'Open Tasks', 5, True)}</tr>{page_rows}</table>
+          <table id='pl'><tr><th>URL</th><th>Page Type</th><th>HTTP</th><th>Indexable</th><th>Words</th><th>Open Tasks</th></tr>{page_rows}</table>
         </div>
         """,
     )

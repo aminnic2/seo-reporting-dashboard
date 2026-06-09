@@ -33,6 +33,20 @@ Dashboard:
 http://127.0.0.1:8000/
 ```
 
+## Production & hosting
+
+The dashboard is live (company-hosted with Docker) at **https://your-dashboard-host.example.com/**
+(login `director` + the password set on the host). See `../DEPLOY.md` and
+`../docs/DEPLOYMENT_OPTIONS.md` for full deployment/redeploy steps.
+
+Configuration is via environment variables (nothing is hardcoded). See `../env.example`:
+
+| Variable | Purpose |
+|---|---|
+| `DASHBOARD_BASE_URL` | Public URL for share/redirect links, e.g. `https://your-dashboard-host.example.com` (falls back to the request host if unset) |
+| `DASHBOARD_USER` / `DASHBOARD_PASSWORD` | Basic Auth on the viewer pages; the `/crawl`, `/ingest`, `/healthz` API stays open for n8n |
+| `SEO_DASHBOARD_DB` | SQLite path (use a persistent volume in production) |
+
 ## Routes
 
 - `POST /ingest`

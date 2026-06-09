@@ -16,3 +16,5 @@ services:
         value: director
       - key: DASHBOARD_PASSWORD
         sync: false                          # set this in the Render dashboard
+      - key: DASHBOARD_BASE_URL
+        sync: false                          # optional: public URL for share links

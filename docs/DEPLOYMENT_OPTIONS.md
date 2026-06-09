@@ -13,20 +13,26 @@ It must run as a **long-lived process** that:
 
 ---
 
-## Current deployment (Render)
-- Hosted on **Render** (Docker) from this repo. Render reads `render.yaml`.
-- URL: `https://seo-dashboard-vlyv.onrender.com`
-- Env vars: `SEO_DASHBOARD_DB` (SQLite path), `DASHBOARD_USER`, `DASHBOARD_PASSWORD` (Basic Auth on the viewer pages; `/crawl` and `/healthz` stay open for n8n).
-- ⚠️ The **free** Render plan **sleeps after ~15 min idle and resets its disk** (data not permanent). For permanent data: set `plan: starter` + add a disk in `render.yaml`, or use Option B.
+## Current deployment (company server — production)
+- **Live URL: `https://your-dashboard-host.example.com/`**
+- Hosted on the **company server with Docker** (set up by Hajar.Dev), from this repo.
+- Env vars: `DASHBOARD_BASE_URL` (public URL for share links, e.g. `https://your-dashboard-host.example.com`), `SEO_DASHBOARD_DB` (SQLite path on a persistent volume), `DASHBOARD_USER`, `DASHBOARD_PASSWORD` (Basic Auth on the viewer pages; `/crawl`, `/ingest`, `/healthz` stay open for n8n). See `env.example`.
+- n8n Workflow 1 posts crawls to `https://your-dashboard-host.example.com/crawl`.
+
+> Historical note: an earlier version was hosted on **Render** (Docker, `render.yaml`) at
+> `https://seo-dashboard-vlyv.onrender.com`. Render's **free** plan sleeps after ~15 min idle
+> and resets its disk (data not permanent), which is why production moved to the company server.
+> Render remains a valid alternative (Option A) — for permanent data use `plan: starter` + a disk.
 
 ---
 
-## Option A — Keep Render, point the company domain/subdomain at it (recommended if they only do DNS)
+## Option A — Host on Render, point a company subdomain at it (if they only do DNS)
 The company does **not** need to run Python — just add **one DNS record**:
-- `seo.companydomain.com`  →  **CNAME**  →  `seo-dashboard-vlyv.onrender.com`
+- `seo.companydomain.com`  →  **CNAME**  →  `<your-service>.onrender.com`
 - Then add `seo.companydomain.com` as a **Custom Domain** in the Render service (Render issues HTTPS automatically).
+- Set `DASHBOARD_BASE_URL=https://seo.companydomain.com` so share links use the branded domain.
 
-Result: branded URL, app stays on Render. Note the free-tier sleep/reset still applies until you move to a paid plan or Option B.
+Result: branded URL, app stays on Render. Note the free-tier sleep/reset still applies until you move to a paid plan or Option B. (Production currently uses Option B — the company server at `https://your-dashboard-host.example.com/`.)
 
 ---
 
@@ -43,6 +49,7 @@ git clone <repo> && cd <repo>
 docker build -t seo-dashboard .
 docker run -d --restart unless-stopped -p 127.0.0.1:8000:8000 \
   -v /opt/seo-data:/data \
+  -e DASHBOARD_BASE_URL=https://your-dashboard-host.example.com \
   -e SEO_DASHBOARD_DB=/data/seo_dashboard.sqlite3 \
   -e DASHBOARD_USER=director -e DASHBOARD_PASSWORD='choose_a_password' \
   --name seo-dashboard seo-dashboard
