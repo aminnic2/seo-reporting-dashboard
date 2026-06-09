@@ -55,6 +55,12 @@ CREATE TABLE IF NOT EXISTS projects (
     name TEXT NOT NULL,
     domain TEXT NOT NULL UNIQUE,
     owner_user_id INTEGER,
+    website_niche TEXT,
+    target_market TEXT,
+    target_language TEXT,
+    description TEXT,
+    concept TEXT,
+    website_type TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -279,7 +285,10 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
     with connect(db_path) as conn:
         conn.executescript(schema)
         ensure_column(conn, "runs", "site_health_json", "TEXT")
-        ensure_column(conn, "projects", "owner_user_id", "INTEGER")
+        for col in ("owner_user_id INTEGER", "website_niche TEXT", "target_market TEXT",
+                    "target_language TEXT", "description TEXT", "concept TEXT", "website_type TEXT"):
+            name, _, ctype = col.partition(" ")
+            ensure_column(conn, "projects", name, ctype)
 
 
 def ensure_column(conn: DBConn, table: str, column: str, column_type: str) -> None:
