@@ -1,13 +1,18 @@
+import csv
+import io
 import json
 import os
 import time
 from html import escape
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel, Field
+
+from . import auth
 
 from .calculations import (
     CALCULATION_VERSION,
@@ -25,49 +30,51 @@ from .calculations import (
     text_html_ratio,
 )
 from .crawler import crawl_site
-from .db import DEFAULT_DB_PATH, connect, init_db, row_to_dict, rows_to_dicts
+from .db import DEFAULT_DB_PATH, connect, init_db, insert_returning_id, row_to_dict, rows_to_dicts
 
 
 DB_PATH = Path(os.environ.get("SEO_DASHBOARD_DB", str(DEFAULT_DB_PATH)))
 app = FastAPI(title="SEO Dashboard", version="0.1.0")
 
 
-# --- Optional password protection for the viewer pages -----------------------
-# Set DASHBOARD_PASSWORD (and optionally DASHBOARD_USER) to require Basic Auth on
-# the HTML pages. Left unset locally => no auth (unchanged behaviour). The API
-# endpoints n8n calls (/crawl, /ingest, /healthz) stay open so automation works.
-import base64
-import secrets
-
-DASHBOARD_USER = os.environ.get("DASHBOARD_USER", "director")
-DASHBOARD_PASSWORD = os.environ.get("DASHBOARD_PASSWORD", "")
-# Public base URL used for share/redirect links (e.g. https://your-dashboard-host.example.com).
-# When unset, links fall back to the host the request came in on. Set this on the
-# server so links stay correct even if the app is reached via an internal address.
+# --- Authentication -----------------------------------------------------------
+# Session-cookie login backed by the users/sessions tables (see auth.py). The API
+# endpoints n8n calls (/crawl, /ingest, /healthz) and the login pages stay open.
 DASHBOARD_BASE_URL = os.environ.get("DASHBOARD_BASE_URL", "").rstrip("/")
-_AUTH_EXEMPT = {"/healthz", "/crawl", "/ingest", "/docs", "/openapi.json", "/redoc"}
+# PageSpeed key is read from the server env (never typed into the form).
+PAGESPEED_API_KEY = os.environ.get("PAGESPEED_API_KEY", "").strip()
+# Paths that never require a logged-in user.
+_AUTH_EXEMPT_EXACT = {"/healthz", "/crawl", "/ingest", "/login", "/logout", "/docs", "/openapi.json", "/redoc"}
+_AUTH_EXEMPT_PREFIX = ("/static/",)
+
+
+def _is_exempt(path: str) -> bool:
+    return path in _AUTH_EXEMPT_EXACT or any(path.startswith(p) for p in _AUTH_EXEMPT_PREFIX)
 
 
 @app.middleware("http")
-async def _basic_auth(request: Request, call_next):
-    if DASHBOARD_PASSWORD and request.url.path not in _AUTH_EXEMPT:
-        header = request.headers.get("authorization", "")
-        ok = False
-        if header.startswith("Basic "):
-            try:
-                user, _, pw = base64.b64decode(header[6:]).decode("utf-8").partition(":")
-                ok = secrets.compare_digest(user, DASHBOARD_USER) and secrets.compare_digest(pw, DASHBOARD_PASSWORD)
-            except Exception:
-                ok = False
-        if not ok:
-            from fastapi.responses import Response
-
-            return Response(
-                "Authentication required.",
-                status_code=401,
-                headers={"WWW-Authenticate": 'Basic realm="SEO Dashboard"'},
-            )
+async def _session_auth(request: Request, call_next):
+    request.state.user = None
+    if _is_exempt(request.url.path):
+        return await call_next(request)
+    token = request.cookies.get(auth.SESSION_COOKIE)
+    user = None
+    if token:
+        try:
+            with connect(DB_PATH) as conn:
+                user = auth.get_session_user(conn, token)
+        except Exception:
+            user = None
+    if not user:
+        return RedirectResponse("/login", status_code=302)
+    request.state.user = user
     return await call_next(request)
+
+
+def public_base_url(request: Request) -> str:
+    """Base URL for share/redirect links. Prefers DASHBOARD_BASE_URL (the public
+    domain, e.g. https://your-dashboard-host.example.com); otherwise uses the request's own host."""
+    return DASHBOARD_BASE_URL or str(request.base_url).rstrip("/")
 
 
 def public_base_url(request: Request) -> str:
@@ -186,11 +193,76 @@ class IngestPayload(BaseModel):
 @app.on_event("startup")
 def startup() -> None:
     init_db(DB_PATH)
+    try:
+        auth.seed_admin(DB_PATH)
+    except Exception:
+        pass
 
 
 @app.get("/healthz")
 def healthz() -> dict[str, str]:
     return {"status": "ok"}
+
+
+# --- Login / logout ----------------------------------------------------------
+def login_page(error: str = "") -> str:
+    err_html = f"<p class='err'>{escape(error)}</p>" if error else ""
+    return f"""<!doctype html><html><head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1"><title>Sign in · SEO Dashboard</title>
+    <style>
+      body {{ font-family: Arial, sans-serif; background: #0f1220; color: #111; display: flex; min-height: 100vh; align-items: center; justify-content: center; margin: 0; }}
+      .card {{ background: #fff; padding: 32px; border-radius: 12px; width: 320px; box-shadow: 0 12px 40px rgba(0,0,0,.35); }}
+      h1 {{ font-size: 20px; margin: 0 0 4px; }}
+      p.sub {{ color: #666; font-size: 13px; margin: 0 0 20px; }}
+      label {{ display: block; font-size: 13px; margin: 12px 0 4px; }}
+      input {{ width: 100%; box-sizing: border-box; padding: 10px; border: 1px solid #ccc; border-radius: 6px; font-size: 14px; }}
+      button {{ width: 100%; margin-top: 18px; padding: 11px; border: 0; border-radius: 6px; background: #0b57d0; color: #fff; font-size: 15px; cursor: pointer; }}
+      button:hover {{ background: #0944a8; }}
+      .err {{ background: #fdecea; color: #b3261e; padding: 8px 10px; border-radius: 6px; font-size: 13px; margin: 0 0 8px; }}
+    </style></head><body>
+    <form class="card" method="post" action="/login">
+      <h1>SEO Dashboard</h1>
+      <p class="sub">Sign in to continue</p>
+      {err_html}
+      <label>Email or username</label>
+      <input name="email" autofocus autocomplete="username">
+      <label>Password</label>
+      <input name="password" type="password" autocomplete="current-password">
+      <button type="submit">Sign in</button>
+    </form></body></html>"""
+
+
+@app.get("/login", response_class=HTMLResponse)
+def login_form() -> HTMLResponse:
+    return HTMLResponse(login_page())
+
+
+@app.post("/login")
+def login_submit(email: str = Form(""), password: str = Form("")):
+    with connect(DB_PATH) as conn:
+        user = auth.get_user_by_login(conn, email)
+        if not user or not user.get("is_active") or not auth.verify_password(password, user.get("password_hash")):
+            return HTMLResponse(login_page("Invalid email or password."), status_code=401)
+        token = auth.create_session(conn, int(user["id"]))
+        conn.commit()
+    resp = RedirectResponse("/", status_code=303)
+    resp.set_cookie(
+        auth.SESSION_COOKIE, token, httponly=True, samesite="lax",
+        max_age=auth.SESSION_DAYS * 86400, secure=auth.COOKIE_SECURE, path="/",
+    )
+    return resp
+
+
+@app.get("/logout")
+def logout(request: Request):
+    token = request.cookies.get(auth.SESSION_COOKIE)
+    if token:
+        with connect(DB_PATH) as conn:
+            auth.delete_session(conn, token)
+            conn.commit()
+    resp = RedirectResponse("/login", status_code=303)
+    resp.delete_cookie(auth.SESSION_COOKIE, path="/")
+    return resp
 
 
 def _persist_payload(payload: IngestPayload) -> tuple[int, int, int]:
@@ -249,14 +321,9 @@ class CrawlRequest(BaseModel):
     pagespeed_sample: int = 5
 
 
-@app.post("/crawl")
-async def crawl(req: CrawlRequest, request: Request, background_tasks: BackgroundTasks) -> dict[str, Any]:
-    """Crawl an entire site, in the background, and produce a full run.
-
-    Returns immediately with a run id so the caller (n8n) never times out. The crawl
-    runs in the background and the dashboard fills in as it finishes. n8n only needs to
-    POST {project, keyword_data, max_pages, pagespeed_api_key}.
-    """
+def _create_crawl_run(req: "CrawlRequest", background_tasks: BackgroundTasks, owner_user_id: int | None = None) -> int:
+    """Create the project+run rows and schedule the background full-site crawl.
+    Shared by the n8n /crawl API and the in-dashboard New Audit form."""
     website = req.project.domain or req.project.name
     init_db(DB_PATH)
     run = req.run or RunIn()
@@ -270,13 +337,25 @@ async def crawl(req: CrawlRequest, request: Request, background_tasks: Backgroun
     run.status = "running"
 
     with connect(DB_PATH) as conn:
-        project_id = upsert_project(conn, req.project)
+        project_id = upsert_project(conn, req.project, owner_user_id=owner_user_id)
         previous_run_id = get_previous_run_id(conn, project_id)
         run_id = create_run(conn, project_id, previous_run_id, run, None)
         insert_keyword_data(conn, run_id, req.keyword_data)
         conn.commit()
 
     background_tasks.add_task(_run_crawl_job, run_id, req)
+    return run_id
+
+
+@app.post("/crawl")
+async def crawl(req: CrawlRequest, request: Request, background_tasks: BackgroundTasks) -> dict[str, Any]:
+    """Crawl an entire site, in the background, and produce a full run.
+
+    Returns immediately with a run id so the caller (n8n) never times out. The crawl
+    runs in the background and the dashboard fills in as it finishes. n8n only needs to
+    POST {project, keyword_data, max_pages, pagespeed_api_key}.
+    """
+    run_id = _create_crawl_run(req, background_tasks)
     base_url = public_base_url(request)
     return {
         "status": "started",
@@ -341,12 +420,33 @@ def keyword_row_to_dict(row: KeywordRowIn) -> dict[str, Any]:
     return data
 
 
-def upsert_project(conn, project: ProjectIn) -> int:
+def upsert_project(conn, project: ProjectIn, owner_user_id: int | None = None) -> int:
     row = conn.execute("SELECT id FROM projects WHERE domain = ?", (project.domain,)).fetchone()
+    ctx = (
+        project.website_niche, project.target_market, project.target_language,
+        project.description, project.concept, project.website_type,
+    )
     if row:
-        return int(row["id"])
-    cur = conn.execute("INSERT INTO projects (name, domain) VALUES (?, ?)", (project.name, project.domain))
-    return int(cur.lastrowid)
+        pid = int(row["id"])
+        conn.execute(
+            """
+            UPDATE projects SET name = ?, website_niche = ?, target_market = ?, target_language = ?,
+                   description = ?, concept = ?, website_type = ?,
+                   owner_user_id = COALESCE(?, owner_user_id)
+            WHERE id = ?
+            """,
+            (project.name, *ctx, owner_user_id, pid),
+        )
+        return pid
+    return insert_returning_id(
+        conn,
+        """
+        INSERT INTO projects (name, domain, owner_user_id, website_niche, target_market,
+                              target_language, description, concept, website_type)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (project.name, project.domain, owner_user_id, *ctx),
+    )
 
 
 def get_previous_run_id(conn, project_id: int) -> int | None:
@@ -365,7 +465,8 @@ def get_previous_run_id(conn, project_id: int) -> int | None:
 
 
 def create_run(conn, project_id: int, previous_run_id: int | None, run: RunIn, site_health: SiteHealthIn | None = None) -> int:
-    cur = conn.execute(
+    return insert_returning_id(
+        conn,
         """
         INSERT INTO runs (
             external_run_id, project_id, started_at, completed_at, crawl_limit,
@@ -389,7 +490,6 @@ def create_run(conn, project_id: int, previous_run_id: int | None, run: RunIn, s
             CALCULATION_VERSION,
         ),
     )
-    return int(cur.lastrowid)
 
 
 def insert_keyword_data(conn, run_id: int, rows: list[KeywordRowIn]) -> None:
@@ -421,7 +521,8 @@ def insert_keyword_data(conn, run_id: int, rows: list[KeywordRowIn]) -> None:
 def insert_page(conn, run_id: int, page: dict[str, Any]) -> int:
     visible_text = clean_text(page.get("visible_text")) or clean_text(page.get("raw_html"))
     raw_html = page.get("raw_html") or ""
-    cur = conn.execute(
+    return insert_returning_id(
+        conn,
         """
         INSERT INTO pages (
             run_id, url, page_type, crawl_status, http_status, is_indexable,
@@ -444,7 +545,6 @@ def insert_page(conn, run_id: int, page: dict[str, Any]) -> int:
             page.get("h1"),
         ),
     )
-    return int(cur.lastrowid)
 
 
 def insert_snapshot(conn, page_id: int, visible_text: str, raw_html: str) -> None:
@@ -932,12 +1032,22 @@ def update_summary(conn, run_id: int) -> None:
     rich_missing = sum(1 for row in rows if row["check_type"] == "rich_snippets" and row["status"] != "Healthy")
     conn.execute(
         """
-        INSERT OR REPLACE INTO run_summary (
+        INSERT INTO run_summary (
             run_id, total_pages, healthy_count, needs_work_count, critical_count,
             open_tasks, avg_readability_score, avg_text_html_ratio,
             mobile_critical_pages, rich_snippet_missing_pages
         )
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(run_id) DO UPDATE SET
+            total_pages=excluded.total_pages,
+            healthy_count=excluded.healthy_count,
+            needs_work_count=excluded.needs_work_count,
+            critical_count=excluded.critical_count,
+            open_tasks=excluded.open_tasks,
+            avg_readability_score=excluded.avg_readability_score,
+            avg_text_html_ratio=excluded.avg_text_html_ratio,
+            mobile_critical_pages=excluded.mobile_critical_pages,
+            rich_snippet_missing_pages=excluded.rich_snippet_missing_pages
         """,
         (
             run_id,
@@ -1255,35 +1365,54 @@ def html_page(title: str, body: str) -> HTMLResponse:
           <meta name="viewport" content="width=device-width, initial-scale=1">
           <title>{title}</title>
           <style>
-            body {{ font-family: Arial, sans-serif; margin: 0; color: #111; background: #f4f6f8; }}
-            header {{ background: #111; color: white; padding: 16px 28px; }}
-            main {{ padding: 24px 28px 48px; }}
-            h1 {{ margin: 0 0 8px; }}
+            body {{ font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; margin: 0; color: #1f2430; background: #eef1f6; }}
+            header {{ background: linear-gradient(90deg,#0f1220,#1b2138); color: #fff; padding: 14px 28px; display: flex; justify-content: space-between; align-items: center; box-shadow: 0 1px 4px rgba(0,0,0,.2); }}
+            header strong {{ font-size: 16px; letter-spacing: .2px; }}
+            header nav a {{ color: #c7d0e0; margin-left: 18px; text-decoration: none; font-size: 14px; }}
+            header nav a:hover {{ color: #fff; }}
+            main {{ padding: 24px 28px 56px; max-width: 1180px; margin: 0 auto; }}
+            h1 {{ margin: 0 0 8px; font-size: 24px; }}
             h2 {{ margin-top: 28px; }}
-            h3 {{ margin: 0 0 10px; }}
-            table {{ border-collapse: collapse; width: 100%; background: white; }}
-            th, td {{ border: 1px solid #ddd; padding: 9px; vertical-align: top; }}
-            th {{ background: #111; color: white; }}
-            a {{ color: #0b57d0; }}
-            .cards {{ display: grid; grid-template-columns: repeat(4, minmax(180px, 1fr)); gap: 12px; margin: 20px 0; }}
-            .card {{ background: white; border: 1px solid #ddd; padding: 16px; min-height: 92px; }}
-            .card strong {{ display: block; font-size: 16px; margin-bottom: 8px; }}
+            h3 {{ margin: 0 0 10px; font-size: 16px; }}
+            table {{ border-collapse: collapse; width: 100%; background: #fff; box-shadow: 0 1px 3px rgba(16,24,40,.08); }}
+            th, td {{ border-bottom: 1px solid #eceef2; padding: 10px 12px; vertical-align: top; text-align: left; font-size: 14px; }}
+            tr:hover td {{ background: #f7f9fc; }}
+            th {{ background: #2b3450; color: #fff; position: sticky; top: 0; z-index: 2; font-weight: 600; white-space: nowrap; }}
+            a {{ color: #2563eb; }}
+            .page-head {{ display: flex; justify-content: space-between; align-items: center; gap: 16px; margin: 8px 0 16px; }}
+            .page-head h1 {{ margin: 0; }}
+            .btn {{ display: inline-block; background: #0b57d0; color: #fff; padding: 9px 16px; border-radius: 6px; text-decoration: none; font-size: 14px; font-weight: 600; }}
+            .btn:hover {{ background: #0944a8; }}
+            .btn.secondary {{ background: #fff; color: #0b57d0; border: 1px solid #0b57d0; }}
+            .fld {{ display: flex; flex-direction: column; margin: 10px 0; }}
+            .fld > span {{ font-size: 13px; color: #444; margin-bottom: 4px; }}
+            .fld input, .fld textarea {{ padding: 9px; border: 1px solid #ccc; border-radius: 6px; font-size: 14px; font-family: inherit; }}
+            .grid2 {{ display: grid; grid-template-columns: 1fr 1fr; gap: 0 16px; }}
+            @media (max-width: 640px) {{ .grid2 {{ grid-template-columns: 1fr; }} }}
+            .cards {{ display: grid; grid-template-columns: repeat(4, minmax(180px, 1fr)); gap: 14px; margin: 20px 0; }}
+            .card {{ background: #fff; border: 1px solid #e6e9ef; border-radius: 12px; padding: 16px; min-height: 92px; box-shadow: 0 1px 3px rgba(16,24,40,.06); }}
+            .card strong {{ display: block; font-size: 14px; color: #5b6472; margin-bottom: 8px; }}
             .kpi {{ font-size: 24px; font-weight: 700; }}
-            .section {{ background: white; border: 1px solid #ddd; padding: 18px; margin: 18px 0; }}
+            .section {{ background: #fff; border: 1px solid #e6e9ef; border-radius: 12px; padding: 18px; margin: 18px 0; box-shadow: 0 1px 3px rgba(16,24,40,.06); }}
             .section-header {{ display: flex; justify-content: space-between; gap: 16px; align-items: baseline; margin-bottom: 12px; }}
-            .pill {{ display: inline-block; padding: 4px 9px; border: 1px solid #ccc; background: #f6f7f8; }}
-            .Healthy {{ background: #d9ead3; }}
-            .NeedsWork, .Needs\\ Work {{ background: #fff2cc; }}
-            .Critical {{ background: #f4cccc; }}
-            .KeywordGap, .NotIndexable, .Redirect, .Broken {{ background: #fff2cc; }}
-            .NotAvailable, .SkippedNotAvailable {{ background: #eeeeee; }}
+            .pill {{ display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #eef1f6; color: #3a4253; }}
+            .Healthy {{ background: #e9f6ee; }}
+            .NeedsWork, .Needs\\ Work {{ background: #fef6e3; }}
+            .Critical {{ background: #fdebea; }}
+            .KeywordGap, .NotIndexable, .Redirect, .Broken {{ background: #fef6e3; }}
+            .NotAvailable, .SkippedNotAvailable {{ background: #f1f3f6; }}
+            .pill.Healthy {{ background: #e3f4e7; color: #1f7a3d; }}
+            .pill.NeedsWork, .pill.Needs\\ Work, .pill.KeywordGap, .pill.NotIndexable, .pill.Redirect, .pill.Broken {{ background: #fef3d6; color: #95630a; }}
+            .pill.Critical {{ background: #fde2e1; color: #b3261e; }}
+            .pill.NotAvailable, .pill.SkippedNotAvailable {{ background: #edeff3; color: #5b6472; }}
             .muted {{ color: #666; }}
             .small {{ font-size: 13px; }}
             .fbar {{ margin: 8px 0; }}
-            .fbar button {{ padding: 4px 10px; margin: 0 5px 5px 0; border: 1px solid #ccc; background: #fff; cursor: pointer; border-radius: 4px; font-size: 12px; }}
-            .fbar button.active {{ background: #222; color: #fff; border-color: #222; }}
+            .fbar button {{ padding: 5px 12px; margin: 0 6px 6px 0; border: 1px solid #d4d9e2; background: #fff; cursor: pointer; border-radius: 999px; font-size: 12px; color: #3a4253; }}
+            .fbar button:hover {{ background: #f3f5f9; }}
+            .fbar button.active {{ background: #2563eb; color: #fff; border-color: #2563eb; }}
             th[data-col] {{ cursor: pointer; user-select: none; }}
-            th[data-col]:hover {{ background: #333; }}
+            th[data-col]:hover {{ background: #36406a; }}
             .arr {{ opacity: 0.55; font-size: 11px; }}
             .tree {{ background: white; border: 1px solid #ddd; padding: 14px 18px; margin: 18px 0; }}
             .tree > summary {{ cursor: pointer; font-weight: 700; font-size: 15px; list-style: none; }}
@@ -1297,7 +1426,7 @@ def html_page(title: str, body: str) -> HTMLResponse:
             .tree .cnt {{ color: #666; font-size: 12px; }}
           </style>
         </head>
-        <body><header><strong>SEO Dashboard</strong></header><main>{body}</main>
+        <body><header><strong>SEO Dashboard</strong><nav><a href="/">Home</a><a href="/logout">Logout</a></nav></header><main>{body}</main>
         <script>
         // --- lightweight client-side filtering (chips) -----------------------
         function flt(id, val) {{
@@ -1392,25 +1521,334 @@ def html_page(title: str, body: str) -> HTMLResponse:
     )
 
 
+def _project_health(latest: dict[str, Any] | None) -> str:
+    """Derive a health pill from the latest run's summary counts / status."""
+    if not latest:
+        return "Pending"
+    status = str(latest.get("status") or "")
+    if status.startswith("running"):
+        return "Running"
+    if status.startswith("error"):
+        return "Critical"
+    if (latest.get("critical_count") or 0) > 0:
+        return "Critical"
+    if (latest.get("needs_work_count") or 0) > 0:
+        return "Needs Work"
+    if latest.get("total_pages"):
+        return "Healthy"
+    return "Pending"
+
+
 @app.get("/", response_class=HTMLResponse)
-def runs_list():
+def home():
     init_db(DB_PATH)
     with connect(DB_PATH) as conn:
-        rows = conn.execute(
+        projects = rows_to_dicts(conn.execute(
+            "SELECT id, name, domain, owner_user_id FROM projects ORDER BY id DESC"
+        ).fetchall())
+        runs = rows_to_dicts(conn.execute(
             """
-            SELECT r.id, r.external_run_id, r.created_at, p.domain, s.total_pages, s.open_tasks,
-                   s.healthy_count, s.needs_work_count, s.critical_count, s.avg_readability_score
-            FROM runs r
-            JOIN projects p ON p.id = r.project_id
-            LEFT JOIN run_summary s ON s.run_id = r.id
+            SELECT r.id, r.project_id, r.status, r.created_at,
+                   s.total_pages, s.open_tasks, s.healthy_count, s.needs_work_count, s.critical_count
+            FROM runs r LEFT JOIN run_summary s ON s.run_id = r.id
             ORDER BY r.id DESC
             """
-        ).fetchall()
-    table_rows = "".join(
-        f"<tr><td><a href='/runs/{row['id']}'>Run {row['id']}</a></td><td>{row['domain']}</td><td>{row['created_at']}</td><td>{row['total_pages'] or 0}</td><td>{row['open_tasks'] or 0}</td><td>{row['avg_readability_score'] or 'Not Available'}</td></tr>"
-        for row in rows
+        ).fetchall())
+
+    runs_by_project: dict[int, list[dict[str, Any]]] = {}
+    for r in runs:
+        runs_by_project.setdefault(r["project_id"], []).append(r)
+
+    project_rows = ""
+    for p in projects:
+        prs = runs_by_project.get(p["id"], [])
+        latest = prs[0] if prs else None
+        health = _project_health(latest)
+        last_cell = (
+            f"<a href='/runs/{latest['id']}'>Run {latest['id']}</a> · {safe(latest['created_at'])}"
+            if latest else "<span class='muted'>No audits yet</span>"
+        )
+        open_tasks = latest.get("open_tasks") if latest else None
+        pages = latest.get("total_pages") if latest else None
+        project_rows += (
+            f"<tr class='frow' data-f='{filter_tag(health)}'>"
+            f"<td><a href='/projects/{p['id']}'>{safe(p['domain'])}</a></td>"
+            f"<td>{len(prs)}</td><td>{last_cell}</td>"
+            f"<td><span class='pill {status_class(health)}'>{safe(health)}</span></td>"
+            f"<td>{safe(pages if pages is not None else 0)}</td>"
+            f"<td>{safe(open_tasks if open_tasks is not None else 0)}</td></tr>"
+        )
+    if not projects:
+        project_rows = "<tr><td colspan='6' class='muted'>No websites yet. Click “New Audit” to crawl your first site.</td></tr>"
+
+    recent = "".join(
+        f"<tr class='frow'><td><a href='/runs/{r['id']}'>Run {r['id']}</a></td>"
+        f"<td>{safe(r['created_at'])}</td><td><span class='pill {status_class(_project_health(r))}'>{safe(_project_health(r))}</span></td>"
+        f"<td>{safe(r.get('total_pages') or 0)}</td><td>{safe(r.get('open_tasks') or 0)}</td></tr>"
+        for r in runs[:15]
+    ) or "<tr><td colspan='5' class='muted'>No runs yet.</td></tr>"
+
+    body = f"""
+    <div class='page-head'>
+      <h1>Websites</h1>
+      <a class='btn' href='/audits/new'>+ New Audit</a>
+    </div>
+    {filter_bar('projects', STATUS_FILTERS)}
+    <table id='projects'><tr><th>Website</th><th>Audits</th><th>Latest run</th><th>Health</th><th>Pages</th><th>Open Tasks</th></tr>{project_rows}</table>
+    <div class='section'>
+      <div class='section-header'><h3>Recent runs</h3></div>
+      <table id='recent'><tr><th>Run</th><th>Date</th><th>Health</th><th>Pages</th><th>Open Tasks</th></tr>{recent}</table>
+    </div>
+    """
+    return html_page("Websites", body)
+
+
+@app.get("/projects/{project_id}", response_class=HTMLResponse)
+def project_detail(project_id: int):
+    with connect(DB_PATH) as conn:
+        project = row_to_dict(conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone())
+        if not project:
+            raise HTTPException(status_code=404, detail="Project not found")
+        runs = rows_to_dicts(conn.execute(
+            """
+            SELECT r.id, r.status, r.created_at, r.trigger_url,
+                   s.total_pages, s.open_tasks, s.healthy_count, s.needs_work_count, s.critical_count, s.avg_readability_score
+            FROM runs r LEFT JOIN run_summary s ON s.run_id = r.id
+            WHERE r.project_id = ? ORDER BY r.id DESC
+            """,
+            (project_id,),
+        ).fetchall())
+
+    def info(label: str, value: Any) -> str:
+        return f"<div class='card'><strong>{escape(label)}</strong><span class='kpi' style='font-size:16px'>{safe(value or 'Not set')}</span></div>"
+
+    run_rows = "".join(
+        f"<tr class='frow' data-f='{filter_tag(_project_health(r))}'>"
+        f"<td><a href='/runs/{r['id']}'>Run {r['id']}</a></td><td>{safe(r['created_at'])}</td>"
+        f"<td><span class='pill {status_class(_project_health(r))}'>{safe(_project_health(r))}</span></td>"
+        f"<td>{safe(r.get('total_pages') or 0)}</td><td>{safe(r.get('open_tasks') or 0)}</td>"
+        f"<td>{safe(r.get('avg_readability_score') if r.get('avg_readability_score') is not None else 'Not Available')}</td></tr>"
+        for r in runs
+    ) or "<tr><td colspan='6' class='muted'>No audits yet for this website.</td></tr>"
+
+    body = f"""
+    <div class='page-head'>
+      <h1>{safe(project['domain'])}</h1>
+      <a class='btn' href='/audits/new?project_id={project_id}'>+ New Audit</a>
+    </div>
+    <p><a href='/'>← All websites</a></p>
+    <div class='cards'>
+      {info('Niche', project.get('website_niche'))}
+      {info('Market', project.get('target_market'))}
+      {info('Language', project.get('target_language'))}
+      {info('Type', project.get('website_type'))}
+    </div>
+    <div class='section'>
+      <div class='section-header'><h3>Audits ({len(runs)})</h3></div>
+      {filter_bar('pruns', STATUS_FILTERS)}
+      <table id='pruns'><tr><th>Run</th><th>Date</th><th>Health</th><th>Pages</th><th>Open Tasks</th><th>Avg Readability</th></tr>{run_rows}</table>
+    </div>
+    """
+    return html_page(safe(project["domain"]), body)
+
+
+# --- New Audit (in-dashboard, triggers the Python crawler directly) ----------
+_KW_KEYS = {
+    "keyword": ["keyword", "keywords", "term", "query"],
+    "monthly_search_volume": ["volume", "search volume", "monthly searches", "monthly_search_volume", "searches", "avg. monthly searches"],
+    "country": ["country", "location", "geo", "market"],
+    "language": ["language", "lang"],
+    "category_target": ["category", "category_target", "group"],
+}
+
+
+def _kw_row_from_dict(d: dict[str, Any]) -> dict[str, Any] | None:
+    low = {str(k).strip().lower(): v for k, v in d.items() if k}
+    def pick(field):
+        for alias in _KW_KEYS[field]:
+            if alias in low and str(low[alias]).strip():
+                return str(low[alias]).strip()
+        return None
+    keyword = pick("keyword")
+    if not keyword:
+        return None
+    vol_raw = pick("monthly_search_volume")
+    volume = None
+    if vol_raw:
+        digits = "".join(ch for ch in vol_raw if ch.isdigit())
+        volume = int(digits) if digits else None
+    return {
+        "keyword": keyword, "monthly_search_volume": volume,
+        "country": pick("country"), "language": pick("language"),
+        "category_target": pick("category_target"), "source": "uploaded_file",
+    }
+
+
+def _parse_keyword_file(filename: str, content: bytes) -> list[dict[str, Any]]:
+    name = (filename or "").lower()
+    rows: list[dict[str, Any]] = []
+    if name.endswith(".xlsx"):
+        try:
+            import openpyxl  # optional dependency
+
+            wb = openpyxl.load_workbook(io.BytesIO(content), read_only=True, data_only=True)
+            ws = wb.active
+            header = None
+            for r in ws.iter_rows(values_only=True):
+                if header is None:
+                    header = [str(c).strip() if c is not None else "" for c in r]
+                    continue
+                d = {header[i]: r[i] for i in range(min(len(header), len(r)))}
+                kw = _kw_row_from_dict(d)
+                if kw:
+                    rows.append(kw)
+        except Exception:
+            return rows
+        return rows
+    # CSV / TSV / text
+    try:
+        text = content.decode("utf-8-sig", errors="replace")
+    except Exception:
+        text = content.decode("latin-1", errors="replace")
+    sample = text[:4096]
+    delim = "\t" if sample.count("\t") > sample.count(",") else ","
+    reader = csv.reader(io.StringIO(text), delimiter=delim)
+    table = [r for r in reader if any(str(c).strip() for c in r)]
+    if not table:
+        return rows
+    header = [c.strip().lower() for c in table[0]]
+    looks_like_header = any(any(a in cell for a in sum(_KW_KEYS.values(), [])) for cell in header)
+    if looks_like_header:
+        for r in table[1:]:
+            kw = _kw_row_from_dict({header[i]: r[i] for i in range(min(len(header), len(r)))})
+            if kw:
+                rows.append(kw)
+    else:  # single column or "keyword, volume"
+        for r in table:
+            kw = _kw_row_from_dict({"keyword": r[0], "volume": r[1] if len(r) > 1 else None})
+            if kw:
+                rows.append(kw)
+    return rows
+
+
+def _parse_keyword_text(text: str) -> list[dict[str, Any]]:
+    rows = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        kw = _kw_row_from_dict({"keyword": parts[0], "volume": parts[1] if len(parts) > 1 else None})
+        if kw:
+            rows.append(kw)
+    return rows
+
+
+def _split_list(value: str) -> list[str]:
+    return [p.strip() for p in (value or "").replace("\n", ",").split(",") if p.strip()]
+
+
+def audit_form_page(project: dict[str, Any] | None = None, error: str = "") -> str:
+    p = project or {}
+    val = lambda k, d="": escape(str(p.get(k) or d))  # noqa: E731
+    err = f"<div class='err' style='background:#fdecea;color:#b3261e;padding:10px;border-radius:6px'>{escape(error)}</div>" if error else ""
+    ps_note = "" if PAGESPEED_API_KEY else " <span class='muted'>(no PageSpeed key configured on server — will be skipped)</span>"
+    return f"""
+    <div class='page-head'><h1>New Audit</h1><a class='btn secondary' href='/'>Cancel</a></div>
+    {err}
+    <form method='post' action='/audits/new' enctype='multipart/form-data' class='section' style='max-width:760px'>
+      <label class='fld'><span>Website URL *</span>
+        <input name='website' required placeholder='https://example.com' value='{val("domain")}'></label>
+      <div class='grid2'>
+        <label class='fld'><span>Niche</span><input name='website_niche' value='{val("website_niche")}' placeholder='jewelry'></label>
+        <label class='fld'><span>Type</span><input name='website_type' value='{val("website_type","E-com")}'></label>
+        <label class='fld'><span>Target market</span><input name='target_market' value='{val("target_market","Switzerland")}'></label>
+        <label class='fld'><span>Target language</span><input name='target_language' value='{val("target_language","German")}'></label>
+      </div>
+      <label class='fld'><span>Description</span><input name='description' value='{val("description")}'></label>
+      <label class='fld'><span>Concept</span><input name='concept' value='{val("concept")}'></label>
+      <div class='grid2'>
+        <label class='fld'><span>Competitor suggestions (comma separated)</span><input name='competitor_suggestions'></label>
+        <label class='fld'><span>Keyword suggestions (comma separated)</span><input name='keyword_suggestions'></label>
+      </div>
+      <label class='fld'><span>Keyword file (CSV or XLSX, optional)</span><input type='file' name='keyword_file' accept='.csv,.tsv,.txt,.xlsx'></label>
+      <label class='fld'><span>…or paste keywords (one per line: <em>keyword, volume</em>)</span><textarea name='keyword_text' rows='3'></textarea></label>
+      <div class='grid2'>
+        <label class='fld'><span>Max pages</span><input name='max_pages' type='number' value='1000' min='1'></label>
+        <label class='fld' style='flex-direction:row;align-items:center;gap:8px;margin-top:24px'>
+          <input type='checkbox' name='run_pagespeed' value='1' style='width:auto'> <span>Run PageSpeed (Core Web Vitals){ps_note}</span></label>
+      </div>
+      <button class='btn' type='submit' style='margin-top:10px'>Start audit</button>
+    </form>
+    """
+
+
+@app.get("/audits/new", response_class=HTMLResponse)
+def new_audit_form(project_id: int | None = None):
+    project = None
+    if project_id:
+        with connect(DB_PATH) as conn:
+            project = row_to_dict(conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone())
+    return html_page("New Audit", audit_form_page(project))
+
+
+@app.post("/audits/new")
+async def create_audit(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    website: str = Form(...),
+    website_niche: str = Form(""),
+    website_type: str = Form(""),
+    target_market: str = Form(""),
+    target_language: str = Form(""),
+    description: str = Form(""),
+    concept: str = Form(""),
+    competitor_suggestions: str = Form(""),
+    keyword_suggestions: str = Form(""),
+    keyword_text: str = Form(""),
+    max_pages: str = Form("1000"),
+    run_pagespeed: str = Form(""),
+    keyword_file: UploadFile | None = File(None),
+):
+    site = website.strip()
+    if not site:
+        return HTMLResponse(html_page("New Audit", audit_form_page(error="Website URL is required.")).body, status_code=400)
+    if not site.lower().startswith(("http://", "https://")):
+        site = "https://" + site
+    host = urlparse(site).hostname or site
+
+    keyword_rows: list[dict[str, Any]] = []
+    if keyword_file is not None and keyword_file.filename:
+        try:
+            keyword_rows = _parse_keyword_file(keyword_file.filename, await keyword_file.read())
+        except Exception:
+            keyword_rows = []
+    keyword_rows += _parse_keyword_text(keyword_text)
+
+    try:
+        max_pages_n = max(1, int(max_pages))
+    except (TypeError, ValueError):
+        max_pages_n = 1000
+
+    use_ps = str(run_pagespeed).strip() in ("1", "on", "true", "yes")
+    req = CrawlRequest(
+        project=ProjectIn(
+            name=host, domain=site, website_niche=website_niche or None, target_market=target_market or None,
+            target_language=target_language or None, description=description or None, concept=concept or None,
+            website_type=website_type or None,
+            competitor_suggestions=_split_list(competitor_suggestions),
+            keyword_suggestions=_split_list(keyword_suggestions),
+        ),
+        keyword_data=[KeywordRowIn(**r) for r in keyword_rows],
+        max_pages=max_pages_n,
+        concurrency=10,
+        pagespeed_api_key=(PAGESPEED_API_KEY if use_ps else ""),
+        pagespeed_sample=5,
     )
-    return html_page("Runs", f"<h1>Runs</h1><table><tr><th>Run</th><th>Domain</th><th>Date</th><th>Pages</th><th>Open Tasks</th><th>Avg Readability</th></tr>{table_rows}</table>")
+    user = getattr(request.state, "user", None)
+    owner_id = int(user["id"]) if user else None
+    run_id = _create_crawl_run(req, background_tasks, owner_user_id=owner_id)
+    return RedirectResponse(f"/runs/{run_id}", status_code=303)
 
 
 @app.get("/runs/{run_id}", response_class=HTMLResponse)
