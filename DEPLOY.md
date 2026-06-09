@@ -3,6 +3,45 @@
 Goal: a stable URL that works 24/7 (even when your laptop is off) and asks the
 director for a password.
 
+## 🚀 SaaS v2 deploy (login + Postgres + in-dashboard audits) — recommended
+
+The app is now a small multi-website SaaS: **email/password login**, a **Websites
+home**, **per-website audit history**, and a **New Audit** form that crawls a site
+from inside the dashboard (n8n is now optional). It runs on **Postgres** in
+production via `DATABASE_URL` (SQLite is still the default for local dev).
+
+Deploy with **docker-compose** (app + Postgres):
+
+```bash
+cp env.example .env          # then edit: POSTGRES_PASSWORD, ADMIN_EMAIL/PASSWORD, etc.
+docker compose up -d --build
+
+# (first time only) bring the existing SQLite runs into Postgres:
+#   put the old seo_dashboard.sqlite3 in ./data/ first, then:
+docker compose run --rm app python scripts/migrate_sqlite_to_postgres.py
+
+# confirm the database is wired correctly:
+docker compose run --rm app python scripts/db_selfcheck.py
+```
+
+Then point **Nginx → `127.0.0.1:8000`** with HTTPS for `your-dashboard-host.example.com` (as today).
+
+**New / changed environment variables** (see `env.example`):
+
+| Variable | Purpose |
+|---|---|
+| `DATABASE_URL` | Postgres URL in production. **Unset = SQLite** (unchanged dev behaviour). |
+| `POSTGRES_DB/USER/PASSWORD` | Used by docker-compose to create Postgres + build `DATABASE_URL`. |
+| `ADMIN_EMAIL` / `ADMIN_PASSWORD` | First admin user, auto-created on first start (falls back to `DASHBOARD_USER`/`DASHBOARD_PASSWORD`). |
+| `COOKIE_SECURE` | `true` in production (HTTPS) so the session cookie is Secure. |
+| `PAGESPEED_API_KEY` | Optional; used when "Run PageSpeed" is ticked on the audit form. |
+
+> The `/crawl` and `/ingest` API stay open for n8n; everything else now requires login.
+> If you deploy **without** `DATABASE_URL`, it still works on SQLite and seeds the admin
+> from `DASHBOARD_PASSWORD` — but use Postgres for the real SaaS.
+
+---
+
 ## ✅ Production (live)
 
 The dashboard is **live and company-hosted**:

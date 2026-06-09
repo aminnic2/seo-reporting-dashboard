@@ -1,0 +1,45 @@
+# SEO Dashboard — app + Postgres on the company server.
+# Usage:
+#   1) copy env.example -> .env and fill in the values
+#   2) docker compose up -d --build
+#   3) (first time, to bring existing SQLite data over)
+#      docker compose run --rm app python scripts/migrate_sqlite_to_postgres.py
+#   4) docker compose run --rm app python scripts/db_selfcheck.py
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-seo}
+      POSTGRES_USER: ${POSTGRES_USER:-seo}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - seo_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-seo}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  app:
+    build: .
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-seo}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-seo}
+      DASHBOARD_BASE_URL: ${DASHBOARD_BASE_URL:-https://your-dashboard-host.example.com}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-director}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set ADMIN_PASSWORD in .env}
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      PAGESPEED_API_KEY: ${PAGESPEED_API_KEY:-}
+      # For the one-time migration only (path to the old SQLite file mounted below):
+      SQLITE_PATH: /data/seo_dashboard.sqlite3
+    volumes:
+      - ./data:/data        # put the existing seo_dashboard.sqlite3 here for migration
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8000:8000"   # put Nginx in front for HTTPS on your-dashboard-host.example.com
+    restart: unless-stopped
+
+volumes:
+  seo_pgdata:
