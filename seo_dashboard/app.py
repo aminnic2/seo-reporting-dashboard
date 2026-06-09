@@ -1365,18 +1365,20 @@ def html_page(title: str, body: str) -> HTMLResponse:
           <meta name="viewport" content="width=device-width, initial-scale=1">
           <title>{title}</title>
           <style>
-            body {{ font-family: Arial, sans-serif; margin: 0; color: #111; background: #f4f6f8; }}
-            header {{ background: #111; color: white; padding: 16px 28px; display: flex; justify-content: space-between; align-items: center; }}
-            header nav a {{ color: #cdd6e0; margin-left: 18px; text-decoration: none; font-size: 14px; }}
-            header nav a:hover {{ color: #fff; text-decoration: underline; }}
-            main {{ padding: 24px 28px 48px; }}
-            h1 {{ margin: 0 0 8px; }}
+            body {{ font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; margin: 0; color: #1f2430; background: #eef1f6; }}
+            header {{ background: linear-gradient(90deg,#0f1220,#1b2138); color: #fff; padding: 14px 28px; display: flex; justify-content: space-between; align-items: center; box-shadow: 0 1px 4px rgba(0,0,0,.2); }}
+            header strong {{ font-size: 16px; letter-spacing: .2px; }}
+            header nav a {{ color: #c7d0e0; margin-left: 18px; text-decoration: none; font-size: 14px; }}
+            header nav a:hover {{ color: #fff; }}
+            main {{ padding: 24px 28px 56px; max-width: 1180px; margin: 0 auto; }}
+            h1 {{ margin: 0 0 8px; font-size: 24px; }}
             h2 {{ margin-top: 28px; }}
-            h3 {{ margin: 0 0 10px; }}
-            table {{ border-collapse: collapse; width: 100%; background: white; }}
-            th, td {{ border: 1px solid #ddd; padding: 9px; vertical-align: top; }}
-            th {{ background: #111; color: white; }}
-            a {{ color: #0b57d0; }}
+            h3 {{ margin: 0 0 10px; font-size: 16px; }}
+            table {{ border-collapse: collapse; width: 100%; background: #fff; box-shadow: 0 1px 3px rgba(16,24,40,.08); }}
+            th, td {{ border-bottom: 1px solid #eceef2; padding: 10px 12px; vertical-align: top; text-align: left; font-size: 14px; }}
+            tr:hover td {{ background: #f7f9fc; }}
+            th {{ background: #2b3450; color: #fff; position: sticky; top: 0; z-index: 2; font-weight: 600; white-space: nowrap; }}
+            a {{ color: #2563eb; }}
             .page-head {{ display: flex; justify-content: space-between; align-items: center; gap: 16px; margin: 8px 0 16px; }}
             .page-head h1 {{ margin: 0; }}
             .btn {{ display: inline-block; background: #0b57d0; color: #fff; padding: 9px 16px; border-radius: 6px; text-decoration: none; font-size: 14px; font-weight: 600; }}
@@ -1387,25 +1389,30 @@ def html_page(title: str, body: str) -> HTMLResponse:
             .fld input, .fld textarea {{ padding: 9px; border: 1px solid #ccc; border-radius: 6px; font-size: 14px; font-family: inherit; }}
             .grid2 {{ display: grid; grid-template-columns: 1fr 1fr; gap: 0 16px; }}
             @media (max-width: 640px) {{ .grid2 {{ grid-template-columns: 1fr; }} }}
-            .cards {{ display: grid; grid-template-columns: repeat(4, minmax(180px, 1fr)); gap: 12px; margin: 20px 0; }}
-            .card {{ background: white; border: 1px solid #ddd; padding: 16px; min-height: 92px; }}
-            .card strong {{ display: block; font-size: 16px; margin-bottom: 8px; }}
+            .cards {{ display: grid; grid-template-columns: repeat(4, minmax(180px, 1fr)); gap: 14px; margin: 20px 0; }}
+            .card {{ background: #fff; border: 1px solid #e6e9ef; border-radius: 12px; padding: 16px; min-height: 92px; box-shadow: 0 1px 3px rgba(16,24,40,.06); }}
+            .card strong {{ display: block; font-size: 14px; color: #5b6472; margin-bottom: 8px; }}
             .kpi {{ font-size: 24px; font-weight: 700; }}
-            .section {{ background: white; border: 1px solid #ddd; padding: 18px; margin: 18px 0; }}
+            .section {{ background: #fff; border: 1px solid #e6e9ef; border-radius: 12px; padding: 18px; margin: 18px 0; box-shadow: 0 1px 3px rgba(16,24,40,.06); }}
             .section-header {{ display: flex; justify-content: space-between; gap: 16px; align-items: baseline; margin-bottom: 12px; }}
-            .pill {{ display: inline-block; padding: 4px 9px; border: 1px solid #ccc; background: #f6f7f8; }}
-            .Healthy {{ background: #d9ead3; }}
-            .NeedsWork, .Needs\\ Work {{ background: #fff2cc; }}
-            .Critical {{ background: #f4cccc; }}
-            .KeywordGap, .NotIndexable, .Redirect, .Broken {{ background: #fff2cc; }}
-            .NotAvailable, .SkippedNotAvailable {{ background: #eeeeee; }}
+            .pill {{ display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #eef1f6; color: #3a4253; }}
+            .Healthy {{ background: #e9f6ee; }}
+            .NeedsWork, .Needs\\ Work {{ background: #fef6e3; }}
+            .Critical {{ background: #fdebea; }}
+            .KeywordGap, .NotIndexable, .Redirect, .Broken {{ background: #fef6e3; }}
+            .NotAvailable, .SkippedNotAvailable {{ background: #f1f3f6; }}
+            .pill.Healthy {{ background: #e3f4e7; color: #1f7a3d; }}
+            .pill.NeedsWork, .pill.Needs\\ Work, .pill.KeywordGap, .pill.NotIndexable, .pill.Redirect, .pill.Broken {{ background: #fef3d6; color: #95630a; }}
+            .pill.Critical {{ background: #fde2e1; color: #b3261e; }}
+            .pill.NotAvailable, .pill.SkippedNotAvailable {{ background: #edeff3; color: #5b6472; }}
             .muted {{ color: #666; }}
             .small {{ font-size: 13px; }}
             .fbar {{ margin: 8px 0; }}
-            .fbar button {{ padding: 4px 10px; margin: 0 5px 5px 0; border: 1px solid #ccc; background: #fff; cursor: pointer; border-radius: 4px; font-size: 12px; }}
-            .fbar button.active {{ background: #222; color: #fff; border-color: #222; }}
+            .fbar button {{ padding: 5px 12px; margin: 0 6px 6px 0; border: 1px solid #d4d9e2; background: #fff; cursor: pointer; border-radius: 999px; font-size: 12px; color: #3a4253; }}
+            .fbar button:hover {{ background: #f3f5f9; }}
+            .fbar button.active {{ background: #2563eb; color: #fff; border-color: #2563eb; }}
             th[data-col] {{ cursor: pointer; user-select: none; }}
-            th[data-col]:hover {{ background: #333; }}
+            th[data-col]:hover {{ background: #36406a; }}
             .arr {{ opacity: 0.55; font-size: 11px; }}
             .tree {{ background: white; border: 1px solid #ddd; padding: 14px 18px; margin: 18px 0; }}
             .tree > summary {{ cursor: pointer; font-weight: 700; font-size: 15px; list-style: none; }}
