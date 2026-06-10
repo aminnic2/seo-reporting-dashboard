@@ -77,10 +77,13 @@ def public_base_url(request: Request) -> str:
     return DASHBOARD_BASE_URL or str(request.base_url).rstrip("/")
 
 
-def public_base_url(request: Request) -> str:
-    """Base URL for share/redirect links. Prefers DASHBOARD_BASE_URL (the public
-    domain, e.g. https://your-dashboard-host.example.com); otherwise uses the request's own host."""
-    return DASHBOARD_BASE_URL or str(request.base_url).rstrip("/")
+def site_name(domain: Any) -> str:
+    """Clean display name for an audited website, e.g. 'example-shop.ch' from 'https://example-shop.ch/'."""
+    d = str(domain or "").strip()
+    if not d:
+        return ""
+    netloc = urlparse(d if "//" in d else "//" + d).netloc
+    return (netloc or d).rstrip("/")
 
 
 class ProjectIn(BaseModel):
@@ -1381,6 +1384,10 @@ def html_page(title: str, body: str) -> HTMLResponse:
             a {{ color: #2563eb; }}
             .page-head {{ display: flex; justify-content: space-between; align-items: center; gap: 16px; margin: 8px 0 16px; }}
             .page-head h1 {{ margin: 0; }}
+            .report-head {{ margin: 6px 0 20px; }}
+            .report-title {{ font-size: 30px; margin: 0 0 4px; letter-spacing: -.3px; }}
+            .report-head .muted a {{ color: #2563eb; text-decoration: none; }}
+            .report-head .muted a:hover {{ text-decoration: underline; }}
             .btn {{ display: inline-block; background: #0b57d0; color: #fff; padding: 9px 16px; border-radius: 6px; text-decoration: none; font-size: 14px; font-weight: 600; }}
             .btn:hover {{ background: #0944a8; }}
             .btn.secondary {{ background: #fff; color: #0b57d0; border: 1px solid #0b57d0; }}
@@ -1776,7 +1783,7 @@ def audit_form_page(project: dict[str, Any] | None = None, error: str = "") -> s
       <div class='grid2'>
         <label class='fld'><span>Max pages</span><input name='max_pages' type='number' value='1000' min='1'></label>
         <label class='fld' style='flex-direction:row;align-items:center;gap:8px;margin-top:24px'>
-          <input type='checkbox' name='run_pagespeed' value='1' style='width:auto'> <span>Run PageSpeed (Core Web Vitals){ps_note}</span></label>
+          <input type='checkbox' name='run_pagespeed' value='1' style='width:auto'> <span>Run PageSpeed (Core Web Vitals) — all pages, adds a few minutes{ps_note}</span></label>
       </div>
       <button class='btn' type='submit' style='margin-top:10px'>Start audit</button>
     </form>
@@ -1843,7 +1850,7 @@ async def create_audit(
         max_pages=max_pages_n,
         concurrency=10,
         pagespeed_api_key=(PAGESPEED_API_KEY if use_ps else ""),
-        pagespeed_sample=5,
+        pagespeed_sample=0,  # 0 = run PageSpeed on ALL indexable pages (per-page Core Web Vitals)
     )
     user = getattr(request.state, "user", None)
     owner_id = int(user["id"]) if user else None
@@ -1964,8 +1971,10 @@ def run_overview(run_id: int):
     return html_page(
         f"Run {run_id}",
         f"""
-        <h1>Workflow 1 Report</h1>
-        <p class='muted'>Run {safe(run_id)} · {safe(run['domain'])}</p>
+        <div class='report-head'>
+          <h1 class='report-title'>{safe(site_name(run['domain']))}</h1>
+          <p class='muted'>SEO Audit &middot; Run {safe(run_id)} &middot; <a href='{safe(run['domain'])}' target='_blank' rel='noopener'>{safe(run['domain'])}</a></p>
+        </div>
         {banner}
         {cards}
         {tree}
