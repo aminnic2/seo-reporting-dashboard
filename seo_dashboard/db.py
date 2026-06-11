@@ -314,12 +314,15 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
             ensure_column(conn, "projects", name, ctype)
         # audit settings snapshot (what the user submitted when starting the run)
         for col in ("settings_json TEXT", "keyword_file_name TEXT", "keyword_rows_count INTEGER",
-                    "created_by_user_id INTEGER"):
+                    "created_by_user_id INTEGER", "keyword_file_blob BLOB"):
             name, _, ctype = col.partition(" ")
             ensure_column(conn, "runs", name, ctype)
         # content-link metadata on existing databases
         ensure_column(conn, "internal_links", "anchor_context", "TEXT")
         ensure_column(conn, "internal_links", "in_content", "INTEGER")
+        # project identity + lifecycle
+        ensure_column(conn, "projects", "canonical_domain", "TEXT")
+        ensure_column(conn, "projects", "archived", "INTEGER")
 
 
 def ensure_column(conn: DBConn, table: str, column: str, column_type: str) -> None:
@@ -333,6 +336,7 @@ def ensure_column(conn: DBConn, table: str, column: str, column_type: str) -> No
             ).fetchall()
         }
         column_type = re.sub(r"\bREAL\b", "DOUBLE PRECISION", column_type)
+        column_type = re.sub(r"\bBLOB\b", "BYTEA", column_type)
     if column not in existing:
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {column_type}")
 

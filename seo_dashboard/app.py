@@ -187,6 +187,10 @@ class SiteHealthIn(BaseModel):
     server_behavior_recommendation: str | None = None
     proper_404_status_code: int | None = None
     proper_404_url: str | None = None
+    proper_404_final_url: str | None = None
+    proper_404_status: str | None = None
+    proper_404_detail: str | None = None
+    proper_404_recommendation: str | None = None
 
 
 class IngestPayload(BaseModel):
@@ -334,7 +338,7 @@ class CrawlRequest(BaseModel):
 
 
 def _create_crawl_run(req: "CrawlRequest", background_tasks: BackgroundTasks, owner_user_id: int | None = None,
-                      keyword_file_name: str | None = None) -> int:
+                      keyword_file_name: str | None = None, keyword_file_bytes: bytes | None = None) -> int:
     """Create the project+run rows (incl. the audit-settings snapshot) and schedule the
     background full-site crawl. Shared by the n8n /crawl API and the dashboard form."""
     website = req.project.domain or req.project.name
@@ -371,8 +375,9 @@ def _create_crawl_run(req: "CrawlRequest", background_tasks: BackgroundTasks, ow
         run_id = create_run(conn, project_id, previous_run_id, run, None)
         insert_keyword_data(conn, run_id, req.keyword_data)
         conn.execute(
-            "UPDATE runs SET settings_json = ?, keyword_file_name = ?, keyword_rows_count = ?, created_by_user_id = ? WHERE id = ?",
-            (json.dumps(settings), keyword_file_name, len(req.keyword_data), owner_user_id, run_id),
+            "UPDATE runs SET settings_json = ?, keyword_file_name = ?, keyword_rows_count = ?, created_by_user_id = ?, keyword_file_blob = ? WHERE id = ?",
+            (json.dumps(settings), keyword_file_name, len(req.keyword_data), owner_user_id,
+             (memoryview(keyword_file_bytes) if keyword_file_bytes else None), run_id),
         )
         conn.commit()
 
@@ -456,32 +461,57 @@ def keyword_row_to_dict(row: KeywordRowIn) -> dict[str, Any]:
     return data
 
 
+def canonical_domain(domain: Any) -> str:
+    """Canonical website identity: https + lowercase host, no www / port / path / slash.
+    example-shop.ch, https://example-shop.ch/, https://www.example-shop.ch -> https://example-shop.ch"""
+    d = str(domain or "").strip().lower()
+    if not d:
+        return ""
+    if "//" not in d:
+        d = "//" + d
+    parsed = urlparse(d)
+    host = (parsed.netloc or parsed.path).split("/")[0].split(":")[0]
+    if host.startswith("www."):
+        host = host[4:]
+    return f"https://{host}" if host else ""
+
+
 def upsert_project(conn, project: ProjectIn, owner_user_id: int | None = None) -> int:
-    row = conn.execute("SELECT id FROM projects WHERE domain = ?", (project.domain,)).fetchone()
+    """Find-or-create a project by CANONICAL domain so the same site never duplicates
+    (example-shop.ch / https://example-shop.ch/ / https://www.example-shop.ch are one project)."""
+    canon = canonical_domain(project.domain)
     ctx = (
         project.website_niche, project.target_market, project.target_language,
         project.description, project.concept, project.website_type,
     )
-    if row:
-        pid = int(row["id"])
+    # Match against existing non-archived projects, normalizing legacy rows on the fly.
+    match_id = None
+    for r in conn.execute("SELECT id, domain, canonical_domain, archived FROM projects").fetchall():
+        if r["archived"]:
+            continue
+        rc = r["canonical_domain"] or canonical_domain(r["domain"])
+        if rc and rc == canon:
+            match_id = int(r["id"])
+            break
+    if match_id is not None:
         conn.execute(
             """
-            UPDATE projects SET name = ?, website_niche = ?, target_market = ?, target_language = ?,
-                   description = ?, concept = ?, website_type = ?,
+            UPDATE projects SET name = ?, canonical_domain = ?, website_niche = ?, target_market = ?,
+                   target_language = ?, description = ?, concept = ?, website_type = ?,
                    owner_user_id = COALESCE(?, owner_user_id)
             WHERE id = ?
             """,
-            (project.name, *ctx, owner_user_id, pid),
+            (project.name, canon, *ctx, owner_user_id, match_id),
         )
-        return pid
+        return match_id
     return insert_returning_id(
         conn,
         """
-        INSERT INTO projects (name, domain, owner_user_id, website_niche, target_market,
+        INSERT INTO projects (name, domain, canonical_domain, owner_user_id, website_niche, target_market,
                               target_language, description, concept, website_type)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (project.name, project.domain, owner_user_id, *ctx),
+        (project.name, canon or project.domain, canon, owner_user_id, *ctx),
     )
 
 
@@ -1355,15 +1385,20 @@ def build_website_health_rows(run: dict[str, Any], pages: list[dict[str, Any]], 
     server_detail = site.get("server_behavior_summary") or f"Direct .htaccess access is not available remotely. Server behavior inferred from HTTP statuses: {redirects} redirects, {broken} broken responses."
     server_rec = site.get("server_behavior_recommendation") or ("Review redirects/server rules for affected URLs." if redirects or broken else "No unexpected server behavior found in the sampled pages.")
 
+    # Proper 404 — prefer the backend probe result (computed during the crawl).
     code_404 = site.get("proper_404_status_code")
-    if code_404 == 404:
+    if site.get("proper_404_status"):
+        status_404 = site["proper_404_status"]
+        detail_404 = site.get("proper_404_detail") or f"Test URL returned HTTP {code_404}."
+        rec_404 = site.get("proper_404_recommendation") or "Ensure missing pages return HTTP 404 or 410."
+    elif code_404 in (404, 410):
         status_404 = "Healthy"
-        detail_404 = "Test URL returned HTTP 404."
-        rec_404 = "The site appears to return a proper 404 for missing URLs."
+        detail_404 = f"Test URL returned HTTP {code_404}, so missing pages are handled correctly."
+        rec_404 = "No action needed — missing pages return a proper 404/410."
     elif code_404 is None:
         status_404 = "Skipped / Not Available"
-        detail_404 = "404 test evidence was not provided by n8n."
-        rec_404 = "Send fake-URL 404 test status from n8n."
+        detail_404 = "The Proper 404 test has not been run for this audit (older run). Re-crawl to calculate it."
+        rec_404 = "Run a new audit so the backend can probe a missing URL."
     elif 300 <= int(code_404) < 400:
         status_404 = "Needs Work"
         detail_404 = f"Test URL redirected with HTTP {code_404} instead of returning 404."
@@ -1497,6 +1532,7 @@ def html_page(title: str, body: str) -> HTMLResponse:
             .btn.secondary {{ background: #fff; color: #0b57d0; border: 1px solid #0b57d0; }}
             .btn.small {{ padding: 5px 10px; font-size: 12px; }}
             td.actions {{ white-space: nowrap; }}
+            .evlink {{ display: inline-block; margin-top: 4px; font-weight: 600; white-space: nowrap; }}
             .fld {{ display: flex; flex-direction: column; margin: 10px 0; }}
             .fld > span {{ font-size: 13px; color: #444; margin-bottom: 4px; }}
             .fld input, .fld textarea {{ padding: 9px; border: 1px solid #ccc; border-radius: 6px; font-size: 14px; font-family: inherit; }}
@@ -1653,12 +1689,15 @@ def _project_health(latest: dict[str, Any] | None) -> str:
 
 
 @app.get("/", response_class=HTMLResponse)
-def home():
+def home(archived: int = 0):
     init_db(DB_PATH)
+    show_archived = bool(archived)
     with connect(DB_PATH) as conn:
+        where = "archived = 1" if show_archived else "(archived IS NULL OR archived = 0)"
         projects = rows_to_dicts(conn.execute(
-            "SELECT id, name, domain, owner_user_id FROM projects ORDER BY id DESC"
+            f"SELECT id, name, domain, owner_user_id FROM projects WHERE {where} ORDER BY id DESC"
         ).fetchall())
+        archived_count = conn.execute("SELECT COUNT(*) AS c FROM projects WHERE archived = 1").fetchone()["c"]
         runs = rows_to_dicts(conn.execute(
             """
             SELECT r.id, r.project_id, r.status, r.created_at,
@@ -1690,20 +1729,35 @@ def home():
             f"<td>{safe(open_tasks if open_tasks is not None else 0)}</td>"
             f"<td>{safe(readability if readability is not None else 'Not Available')}</td>"
             f"<td class='actions'><a class='btn small secondary' href='/projects/{p['id']}'>Open</a> "
-            f"<a class='btn small' href='/audits/new?project_id={p['id']}'>Re-crawl</a></td></tr>"
+            + (
+                f"<form method='post' action='/projects/{p['id']}/unarchive' style='display:inline'>"
+                f"<button class='btn small' type='submit'>Restore</button></form>"
+                if show_archived else
+                f"<a class='btn small' href='/audits/new?project_id={p['id']}'>Re-crawl</a> "
+                f"<form method='post' action='/projects/{p['id']}/archive' style='display:inline' "
+                f"onsubmit=\"return confirm('Archive {escape(site_name(p['domain']))}? It will be hidden from the list (runs are kept).')\">"
+                f"<button class='btn small secondary' type='submit'>Archive</button></form>"
+            )
+            + "</td></tr>"
         )
     if not projects:
-        project_rows = "<tr><td colspan='7' class='muted'>No websites yet. Click “New Audit” to crawl your first site.</td></tr>"
+        empty = "No archived websites." if show_archived else "No websites yet. Click “New Audit” to crawl your first site."
+        project_rows = f"<tr><td colspan='7' class='muted'>{empty}</td></tr>"
 
+    archived_link = (
+        f"<p class='muted'><a href='/'>← Active websites</a></p>" if show_archived
+        else (f"<p class='muted'><a href='/?archived=1'>View archived websites ({archived_count})</a></p>" if archived_count else "")
+    )
     body = f"""
     <div class='page-head'>
-      <h1>Websites</h1>
+      <h1>{'Archived websites' if show_archived else 'Websites'}</h1>
       <a class='btn' href='/audits/new'>+ New Audit</a>
     </div>
+    {archived_link}
     {filter_bar('projects', STATUS_FILTERS)}
     <table id='projects'><tr><th>Website</th><th>Health</th><th>Last crawl</th><th>Pages</th><th>Open Tasks</th><th>Avg Readability</th><th>Actions</th></tr>{project_rows}</table>
     """
-    return html_page("Websites", body)
+    return html_page("Archived websites" if show_archived else "Websites", body)
 
 
 @app.get("/projects/{project_id}", response_class=HTMLResponse)
@@ -1759,12 +1813,30 @@ def project_detail(project_id: int):
         for r in runs
     )
 
+    archived = bool(project.get("archived"))
+    archived_badge = " <span class='pill NeedsWork'>Archived</span>" if archived else ""
+    if archived:
+        lifecycle = (
+            f"<form method='post' action='/projects/{project_id}/unarchive' style='display:inline'>"
+            f"<button class='btn small secondary' type='submit'>Restore</button></form> "
+        )
+    else:
+        lifecycle = (
+            f"<form method='post' action='/projects/{project_id}/archive' style='display:inline' "
+            f"onsubmit=\"return confirm('Archive this website? It is hidden from the list; runs are kept.')\">"
+            f"<button class='btn small secondary' type='submit'>Archive</button></form> "
+        )
+    lifecycle += (
+        f"<a class='btn small secondary' href='/projects/{project_id}/delete' "
+        f"style='border-color:#b3261e;color:#b3261e'>Delete…</a>"
+    )
+
     body = f"""
     <div class='page-head'>
-      <h1>{safe(site_name(project['domain']))}</h1>
+      <h1>{safe(site_name(project['domain']))}{archived_badge}</h1>
       <a class='btn' href='/audits/new?project_id={project_id}'>↻ Re-crawl Website</a>
     </div>
-    <p class='muted'><a href='/'>← All websites</a> · <a href='{safe(project['domain'])}' target='_blank' rel='noopener'>{safe(project['domain'])}</a></p>
+    <p class='muted'><a href='/'>← All websites</a> · <a href='{safe(project['domain'])}' target='_blank' rel='noopener'>{safe(project['domain'])}</a> · {lifecycle}</p>
     <div class='cards'>
       {info('Niche', project.get('website_niche'))}
       {info('Market', project.get('target_market'))}
@@ -1779,6 +1851,85 @@ def project_detail(project_id: int):
     </details>
     """
     return html_page(safe(site_name(project["domain"])), body)
+
+
+def _set_archived(project_id: int, value: int) -> None:
+    with connect(DB_PATH) as conn:
+        if not conn.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone():
+            raise HTTPException(status_code=404, detail="Project not found")
+        conn.execute("UPDATE projects SET archived = ? WHERE id = ?", (value, project_id))
+        conn.commit()
+
+
+@app.post("/projects/{project_id}/archive")
+def project_archive(project_id: int):
+    _set_archived(project_id, 1)
+    return RedirectResponse("/", status_code=303)
+
+
+@app.post("/projects/{project_id}/unarchive")
+def project_unarchive(project_id: int):
+    _set_archived(project_id, 0)
+    return RedirectResponse(f"/projects/{project_id}", status_code=303)
+
+
+@app.get("/projects/{project_id}/delete", response_class=HTMLResponse)
+def project_delete_confirm(project_id: int, request: Request):
+    with connect(DB_PATH) as conn:
+        project = row_to_dict(conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone())
+        if not project:
+            raise HTTPException(status_code=404, detail="Project not found")
+        runs = conn.execute("SELECT COUNT(*) AS c FROM runs WHERE project_id = ?", (project_id,)).fetchone()["c"]
+        tasks = conn.execute(
+            "SELECT COUNT(*) AS c FROM tasks WHERE run_id IN (SELECT id FROM runs WHERE project_id = ?)",
+            (project_id,),
+        ).fetchone()["c"]
+    user = getattr(request.state, "user", None)
+    is_admin = bool(user and str(user.get("role")) == "admin")
+    admin_note = "" if is_admin else "<p class='muted'>Only an admin can permanently delete. You can <strong>Archive</strong> instead to hide it.</p>"
+    delete_btn = (
+        f"<form method='post' action='/projects/{project_id}/delete'>"
+        f"<button class='btn' type='submit' style='background:#b3261e'>Permanently delete this website and all {runs} run(s)</button></form>"
+        if is_admin else ""
+    )
+    body = f"""
+    <div class='page-head'><h1>Delete {safe(site_name(project['domain']))}?</h1></div>
+    <div class='section'>
+      <p>This permanently removes the website and <strong>all {runs} run(s)</strong>, their pages, checks, and {tasks} task(s). This cannot be undone.</p>
+      <p>Prefer to keep the data? <form method='post' action='/projects/{project_id}/archive' style='display:inline'><button class='btn secondary' type='submit'>Archive instead</button></form></p>
+      {admin_note}
+      {delete_btn}
+      <p style='margin-top:14px'><a href='/projects/{project_id}'>← Cancel</a></p>
+    </div>
+    """
+    return html_page("Delete website", body)
+
+
+@app.post("/projects/{project_id}/delete")
+def project_delete(project_id: int, request: Request):
+    user = getattr(request.state, "user", None)
+    if not (user and str(user.get("role")) == "admin"):
+        raise HTTPException(status_code=403, detail="Admin only")
+    with connect(DB_PATH) as conn:
+        if not conn.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone():
+            raise HTTPException(status_code=404, detail="Project not found")
+        run_ids = [r["id"] for r in conn.execute("SELECT id FROM runs WHERE project_id = ?", (project_id,)).fetchall()]
+        page_ids = []
+        if run_ids:
+            qmarks = ",".join("?" * len(run_ids))
+            page_ids = [r["id"] for r in conn.execute(f"SELECT id FROM pages WHERE run_id IN ({qmarks})", tuple(run_ids)).fetchall()]
+        if page_ids:
+            pq = ",".join("?" * len(page_ids))
+            for tbl in ("page_snapshots", "internal_links", "images"):
+                conn.execute(f"DELETE FROM {tbl} WHERE page_id IN ({pq})", tuple(page_ids))
+        if run_ids:
+            rq = ",".join("?" * len(run_ids))
+            for tbl in ("internal_link_evidence", "checks", "tasks", "keyword_data", "run_summary", "pages"):
+                conn.execute(f"DELETE FROM {tbl} WHERE run_id IN ({rq})", tuple(run_ids))
+        conn.execute("DELETE FROM runs WHERE project_id = ?", (project_id,))
+        conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+        conn.commit()
+    return RedirectResponse("/", status_code=303)
 
 
 # --- New Audit (in-dashboard, triggers the Python crawler directly) ----------
@@ -1992,12 +2143,15 @@ async def create_audit(
 
     keyword_rows: list[dict[str, Any]] = []
     keyword_file_name: str | None = None
+    keyword_file_bytes: bytes | None = None
     if keyword_file is not None and keyword_file.filename:
         try:
-            keyword_rows = _parse_keyword_file(keyword_file.filename, await keyword_file.read())
+            keyword_file_bytes = await keyword_file.read()
+            keyword_rows = _parse_keyword_file(keyword_file.filename, keyword_file_bytes)
             keyword_file_name = keyword_file.filename
         except Exception:
             keyword_rows = []
+            keyword_file_bytes = None
     keyword_rows += _parse_keyword_text(keyword_text)
 
     # Re-crawl convenience: when no new keyword data is provided, reuse the previous
@@ -2037,13 +2191,14 @@ async def create_audit(
     )
     user = getattr(request.state, "user", None)
     owner_id = int(user["id"]) if user else None
-    run_id = _create_crawl_run(req, background_tasks, owner_user_id=owner_id, keyword_file_name=keyword_file_name)
+    run_id = _create_crawl_run(req, background_tasks, owner_user_id=owner_id,
+                               keyword_file_name=keyword_file_name, keyword_file_bytes=keyword_file_bytes)
     return RedirectResponse(f"/runs/{run_id}", status_code=303)
 
 
 # --- Audit settings snapshot (view + PDF) -------------------------------------
-def _load_run_settings(run_id: int) -> tuple[dict[str, Any], dict[str, Any], list[tuple[str, Any]]]:
-    """(run, project, [(label, value), ...]) for the audit-setup snapshot of a run."""
+def _load_run_settings(run_id: int) -> tuple[dict[str, Any], dict[str, Any], list[tuple[str, Any]], bool]:
+    """(run, project, [(label, value), ...], keyword_file_available) for an audit snapshot."""
     with connect(DB_PATH) as conn:
         run = row_to_dict(conn.execute(
             "SELECT r.*, p.domain, p.id AS pid FROM runs r JOIN projects p ON p.id = r.project_id WHERE r.id = ?",
@@ -2068,6 +2223,10 @@ def _load_run_settings(run_id: int) -> tuple[dict[str, Any], dict[str, Any], lis
     def pick(key: str) -> Any:  # snapshot first, then live project fields (older runs)
         return s.get(key) if s.get(key) not in (None, "", []) else project.get(key)
 
+    kw_file_name = run.get("keyword_file_name") or s.get("keyword_file_name")
+    has_file = run.get("keyword_file_blob") is not None
+    file_avail = "Yes — downloadable" if has_file else ("Original file not stored for this run" if kw_file_name else "No file uploaded")
+
     rows: list[tuple[str, Any]] = [
         ("Website URL", s.get("website") or project.get("domain")),
         ("Audit date", run.get("created_at")),
@@ -2081,20 +2240,27 @@ def _load_run_settings(run_id: int) -> tuple[dict[str, Any], dict[str, Any], lis
         ("Concept", pick("concept")),
         ("Competitor suggestions", ", ".join(s.get("competitor_suggestions") or []) or None),
         ("Keyword suggestions", ", ".join(s.get("keyword_suggestions") or []) or None),
-        ("Keyword file", run.get("keyword_file_name") or s.get("keyword_file_name")),
+        ("Keyword file", kw_file_name),
+        ("Keyword file available", file_avail),
         ("Keyword rows", kw_count),
         ("Max pages", s.get("max_pages") or run.get("crawl_limit")),
         ("PageSpeed enabled", ("Yes" if s.get("pagespeed_enabled") else "No") if s else "Not recorded"),
     ]
-    return run, project, rows
+    return run, project, rows, has_file
 
 
 @app.get("/runs/{run_id}/settings", response_class=HTMLResponse)
 def run_settings(run_id: int):
-    run, project, rows = _load_run_settings(run_id)
+    run, project, rows, has_file = _load_run_settings(run_id)
     note = "" if run.get("settings_json") else "<p class='muted'>This audit predates settings snapshots — values shown are the website's saved settings.</p>"
+
+    def _value_cell(label: str, value: Any) -> str:
+        if label == "Keyword file" and value and has_file:
+            return f"{safe(value)} <a class='btn small secondary' href='/runs/{run_id}/keyword-file/download' title='Download original file'>⬇ Download</a>"
+        return safe(value if value not in (None, "") else "Not set")
+
     table = "".join(
-        f"<tr><td style='width:240px'><strong>{escape(label)}</strong></td><td>{safe(value if value not in (None, '') else 'Not set')}</td></tr>"
+        f"<tr><td style='width:240px'><strong>{escape(label)}</strong></td><td>{_value_cell(label, value)}</td></tr>"
         for label, value in rows
     )
     body = f"""
@@ -2109,11 +2275,32 @@ def run_settings(run_id: int):
     return html_page(f"Audit Settings · Run {run_id}", body)
 
 
+@app.get("/runs/{run_id}/keyword-file/download")
+def run_keyword_file_download(run_id: int):
+    from fastapi.responses import Response
+
+    with connect(DB_PATH) as conn:
+        row = row_to_dict(conn.execute(
+            "SELECT keyword_file_name, keyword_file_blob FROM runs WHERE id = ?", (run_id,)
+        ).fetchone())
+    if not row:
+        raise HTTPException(status_code=404, detail="Run not found")
+    blob = row.get("keyword_file_blob")
+    if blob is None:
+        raise HTTPException(status_code=404, detail="Original keyword file not stored for this run.")
+    data = bytes(blob) if not isinstance(blob, (bytes, bytearray)) else bytes(blob)
+    name = row.get("keyword_file_name") or f"keywords-run{run_id}.dat"
+    lower = name.lower()
+    media = ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" if lower.endswith(".xlsx")
+             else "text/csv" if lower.endswith((".csv", ".tsv", ".txt")) else "application/octet-stream")
+    return Response(data, media_type=media, headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
 @app.get("/runs/{run_id}/settings.pdf")
 def run_settings_pdf(run_id: int):
     from fastapi.responses import Response
 
-    run, project, rows = _load_run_settings(run_id)
+    run, project, rows, _ = _load_run_settings(run_id)
     name = site_name(run.get("domain"))
     pdf_bytes = simple_pdf(
         f"SEO Audit Setup · {name}",
@@ -2305,8 +2492,15 @@ def page_detail(page_id: int):
         ordered = section_checks if name == "Keyword Check" else sorted(section_checks, key=lambda c: severity_rank(c.get("status")))
         section_status = phase_status([str(row.get("status")) for row in ordered if row.get("status")])
         table_id = "sec-" + name.lower().replace(" ", "").replace("/", "")
+
+        def _found_cell(check: dict[str, Any]) -> str:
+            detail = safe(check.get("detail"))
+            if check.get("check_type") == "internal_linking_anchors":
+                detail += " <a href='#internal-links' class='evlink'>View link evidence ↓</a>"
+            return detail
+
         rows = "".join(
-            f"<tr class='frow {status_class(check.get('status'))}' data-f='{filter_tag(check.get('status'))}'><td>{check_label(check.get('check_type'))}</td><td>{safe(check.get('status'))}</td><td>{safe(check.get('score_label'))}</td><td>{safe(check.get('detail'))}</td><td>{safe(check.get('recommendation'))}</td><td>{safe(check.get('previous_value'))}</td><td>{safe(check.get('change_direction'))}</td></tr>"
+            f"<tr class='frow {status_class(check.get('status'))}' data-f='{filter_tag(check.get('status'))}'><td>{check_label(check.get('check_type'))}</td><td>{safe(check.get('status'))}</td><td>{safe(check.get('score_label'))}</td><td>{_found_cell(check)}</td><td>{safe(check.get('recommendation'))}</td><td>{safe(check.get('previous_value'))}</td><td>{safe(check.get('change_direction'))}</td></tr>"
             for check in ordered
         )
         return f"""

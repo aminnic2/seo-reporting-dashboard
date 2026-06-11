@@ -16,6 +16,11 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 
+try:
+    from bs4 import BeautifulSoup
+except Exception:  # pragma: no cover - bs4 is a hard dependency in production
+    BeautifulSoup = None
+
 UA = "Mozilla/5.0 (compatible; SEO-Dashboard-Crawler/1.0)"
 HEADERS = {"User-Agent": UA, "Accept": "text/html,application/xhtml+xml,application/xml"}
 
@@ -148,90 +153,55 @@ def _strip_tags(html: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-# --- boilerplate detection (header/footer/nav/menu/cookie regions) ----------
-_BP_TAGS = ("header", "nav", "footer", "aside")
-_BP_ATTR_RE = re.compile(
-    r"(?:class|id)\s*=\s*[\"']([^\"']*)[\"']", re.I
-)
-_BP_TOKEN_RE = re.compile(
-    r"(?:^|[\s_-])(nav|navbar|menu|megamenu|mega-menu|main-menu|mobile-menu|header|footer|"
-    r"site-header|site-footer|cookie|cookies|breadcrumb|breadcrumbs|sidebar|offcanvas|topbar|widget)(?:$|[\s_-])",
-    re.I,
-)
-_BP_ROLE_RE = re.compile(r"role\s*=\s*[\"'](navigation|banner|contentinfo|menu|menubar)[\"']", re.I)
-_CONTENT_TOKEN_RE = re.compile(
-    r"(?:^|[\s_-])(content|entry-content|page-content|product-content|post-content|main-content|article-body)(?:$|[\s_-])",
-    re.I,
-)
+# --- boilerplate detection (real HTML parser; reliable on page-builder markup) -
+# A link is excluded from internal-link analysis if any ANCESTOR is a header/nav/
+# footer region, has a navigation/banner/contentinfo role, or carries a nav/menu/
+# cookie/sidebar class. We deliberately do NOT match generic words like "widget"
+# or "content" — page builders (Elementor, etc.) wrap real content in those.
+_BP_TAGS = {"header", "nav", "footer"}
+_BP_ROLES = {"navigation", "banner", "contentinfo", "menu", "menubar"}
+_BP_WORDS = {
+    "nav", "navbar", "navigation", "menu", "megamenu", "submenu", "breadcrumb", "breadcrumbs",
+    "cookie", "cookies", "consent", "offcanvas", "sidebar", "masthead", "colophon", "topbar", "pagination",
+}
 
 
-def _find_matching_close(html: str, tag: str, search_from: int) -> int:
-    """Position after the close tag matching an already-opened <tag>, counting nesting."""
-    depth = 1
-    pattern = re.compile(rf"<(/?){re.escape(tag)}\b[^>]*>", re.I)
-    for m in pattern.finditer(html, search_from):
-        depth += -1 if m.group(1) else 1
-        if depth == 0:
-            return m.end()
-    return len(html)
+def _node_words(node: Any) -> set[str]:
+    """Lowercased word-parts of a node's class + id (split on -, _, space)."""
+    out: set[str] = set()
+    items = list(node.get("class") or [])
+    if node.get("id"):
+        items.append(node.get("id"))
+    for value in items:
+        for part in re.split(r"[-_ ]", str(value).lower()):
+            if part:
+                out.add(part)
+    return out
 
 
-def _block_spans(html: str, open_re: re.Pattern) -> list[tuple[int, int]]:
-    """Spans of elements whose opening tag matches open_re (close found by tag nesting)."""
-    spans: list[tuple[int, int]] = []
-    for m in open_re.finditer(html):
-        tag = m.group(1).lower()
-        end = _find_matching_close(html, tag, m.end())
-        spans.append((m.start(), end))
-        if len(spans) >= 80:
-            break
-    return spans
+def _is_boilerplate_link(a: Any) -> bool:
+    """True if the <a> sits inside header/footer/nav/menu/sidebar/cookie boilerplate."""
+    for parent in a.parents:
+        if parent is None or parent.name is None:
+            continue
+        if parent.name in _BP_TAGS:
+            return True
+        if str(parent.get("role") or "").lower() in _BP_ROLES:
+            return True
+        if _node_words(parent) & _BP_WORDS:
+            return True
+    return False
 
 
-def boilerplate_spans(html: str) -> list[tuple[int, int]]:
-    """Regions to EXCLUDE from internal-link analysis: header/footer/nav/aside tags,
-    role=navigation/banner/contentinfo, and common menu/cookie/breadcrumb containers."""
-    spans = _block_spans(html, re.compile(r"<(header|nav|footer|aside)\b[^>]*>", re.I))
-    open_any = re.compile(r"<(div|ul|ol|section)\b[^>]*>", re.I)
-    for m in open_any.finditer(html):
-        tag_html = m.group(0)
-        attr_hit = any(_BP_TOKEN_RE.search(v) for v in _BP_ATTR_RE.findall(tag_html))
-        if attr_hit or _BP_ROLE_RE.search(tag_html):
-            end = _find_matching_close(html, m.group(1).lower(), m.end())
-            spans.append((m.start(), end))
-            if len(spans) >= 160:
-                break
-    return spans
-
-
-def content_spans(html: str) -> list[tuple[int, int]]:
-    """Preferred content regions: <main>, <article>, or content-classed containers."""
-    spans = _block_spans(html, re.compile(r"<(main|article)\b[^>]*>", re.I))
-    open_any = re.compile(r"<(div|section)\b[^>]*>", re.I)
-    for m in open_any.finditer(html):
-        if any(_CONTENT_TOKEN_RE.search(v) for v in _BP_ATTR_RE.findall(m.group(0))):
-            end = _find_matching_close(html, m.group(1).lower(), m.end())
-            spans.append((m.start(), end))
-            if len(spans) >= 40:
-                break
-    return spans
-
-
-def _in_spans(pos: int, spans: list[tuple[int, int]]) -> bool:
-    return any(s <= pos < e for s, e in spans)
-
-
-def _anchor_context(html: str, start: int, end: int, radius: int = 240) -> str:
-    """Visible text immediately around a link (for 'nearby context' evidence)."""
-    before_raw = html[max(0, start - radius):start]
-    # the window may begin mid-tag: drop the dangling fragment before the first '>'
-    gt, lt = before_raw.find(">"), before_raw.find("<")
-    if gt != -1 and (lt == -1 or gt < lt):
-        before_raw = before_raw[gt + 1:]
-    before = _strip_tags(before_raw)
-    after = _strip_tags(html[end:end + radius])
-    ctx = (before[-90:].strip() + " … " + after[:90].strip()).strip(" …")
-    return ctx[:220]
+def _node_context(a: Any) -> str | None:
+    """Nearby visible text for a link: the text of its containing block."""
+    block = a.find_parent(["p", "li", "td", "h1", "h2", "h3", "h4", "figcaption", "blockquote", "dd"])
+    if block is None:
+        block = a.parent
+    if block is None:
+        return None
+    text = re.sub(r"\s+", " ", block.get_text(" ", strip=True))
+    return text[:220] or None
 
 
 def mark_sitewide_links(pages: list[dict[str, Any]], threshold: float = 0.6) -> None:
@@ -283,46 +253,40 @@ def extract_page(url: str, status: int, headers: dict[str, str], body: str) -> d
     h1_values = [_strip_tags(h) for h in re.findall(r"<h1[^>]*>([\s\S]*?)</h1>", body or "", re.I)]
     h1_values = [h for h in h1_values if h]
 
-    # internal links — flag whether each link sits in real content (vs header/footer/
-    # nav/menu/cookie boilerplate) and capture the nearby text for evidence.
+    # internal links — parse the DOM and flag whether each link sits in real content
+    # (vs header/footer/nav/menu/cookie boilerplate), capturing nearby text for evidence.
     host = urlparse(url).hostname or ""
-    bp_spans = boilerplate_spans(body or "")
-    ct_spans = content_spans(body or "")
-    # Position-preserving copy with boilerplate blanked, so anchor context windows
-    # never pick up header/footer/menu text.
-    if bp_spans:
-        pieces, prev = [], 0
-        for s, e in sorted(bp_spans):
-            s, e = max(s, prev), max(e, prev)
-            pieces.append((body or "")[prev:s])
-            pieces.append(" " * (e - s))
-            prev = e
-        pieces.append((body or "")[prev:])
-        ctx_body = "".join(pieces)
-    else:
-        ctx_body = body or ""
     links: list[dict[str, Any]] = []
-    for m in re.finditer(r'<a\b[^>]*\shref\s*=\s*("|\')([^"\'#]+)\1[^>]*>([\s\S]*?)</a>', body or "", re.I):
+    soup = None
+    if BeautifulSoup is not None and body:
         try:
-            absu = urljoin(url, m.group(2))
+            soup = BeautifulSoup(body, "html.parser")
         except Exception:
-            absu = m.group(2)
-        anchor = _strip_tags(m.group(3))[:200]
-        try:
-            internal = (urlparse(absu).hostname or "") == host
-        except Exception:
-            internal = True
-        in_boiler = _in_spans(m.start(), bp_spans)
-        in_content = (not in_boiler) and (_in_spans(m.start(), ct_spans) if ct_spans else True)
-        links.append({
-            "target_url": absu,
-            "anchor_text": anchor,
-            "is_internal": internal,
-            "in_content": in_content,
-            "anchor_context": _anchor_context(ctx_body, m.start(), m.end()) if in_content else None,
-        })
-        if len(links) >= 500:
-            break
+            soup = None
+    if soup is not None:
+        for a in soup.find_all("a", href=True):
+            href = str(a.get("href") or "").split("#")[0].strip()
+            if not href or href.lower().startswith(("javascript:", "mailto:", "tel:", "data:")):
+                continue
+            try:
+                absu = urljoin(url, href)
+            except Exception:
+                absu = href
+            anchor = re.sub(r"\s+", " ", a.get_text(" ", strip=True))[:200]
+            try:
+                internal = (urlparse(absu).hostname or "") == host
+            except Exception:
+                internal = True
+            in_content = not _is_boilerplate_link(a)
+            links.append({
+                "target_url": absu,
+                "anchor_text": anchor,
+                "is_internal": internal,
+                "in_content": in_content,
+                "anchor_context": _node_context(a) if in_content else None,
+            })
+            if len(links) >= 600:
+                break
 
     # images
     images: list[dict[str, Any]] = []
@@ -456,6 +420,68 @@ async def sample_pagespeed(
     }
 
 
+async def probe_404(client: httpx.AsyncClient, website: str) -> dict[str, Any]:
+    """Request a URL that should not exist and judge how the site handles missing pages."""
+    import time as _t
+
+    fake_url = website.rstrip("/") + f"/__seo-test-404-{int(_t.time())}"
+    result: dict[str, Any] = {
+        "proper_404_url": fake_url,
+        "proper_404_status_code": None,
+        "fake_404_final_url": None,
+        "proper_404_status": "Skipped / Not Available",
+        "proper_404_detail": "404 handling could not be checked.",
+        "proper_404_recommendation": "Ensure missing pages return HTTP 404 or 410.",
+    }
+    try:
+        resp = await client.get(fake_url, follow_redirects=True)
+    except Exception:
+        return result
+    code = resp.status_code
+    final = str(resp.url)
+    home = website.rstrip("/") + "/"
+    result["proper_404_status_code"] = code
+    result["fake_404_final_url"] = final
+    redirected_home = final.rstrip("/") in (website.rstrip("/"), home.rstrip("/"))
+    if code in (404, 410):
+        result.update(
+            proper_404_status="Healthy",
+            proper_404_detail=f"Test URL returned HTTP {code}, so missing pages are handled correctly.",
+            proper_404_recommendation="No action needed — missing pages return a proper 404/410.",
+        )
+    elif code == 200 and redirected_home:
+        result.update(
+            proper_404_status="Needs Work",
+            proper_404_detail="Test URL redirected to the homepage instead of returning 404.",
+            proper_404_recommendation="Return HTTP 404 for missing pages instead of redirecting to the homepage.",
+        )
+    elif code == 200:
+        result.update(
+            proper_404_status="Needs Work",
+            proper_404_detail="Test URL returned HTTP 200. This may be a soft 404 and should be fixed.",
+            proper_404_recommendation="Configure missing pages to return HTTP 404 (or 410) instead of 200.",
+        )
+    elif code >= 500:
+        result.update(
+            proper_404_status="Critical",
+            proper_404_detail=f"Test URL returned a server error (HTTP {code}) instead of a clean 404.",
+            proper_404_recommendation="Fix the server so missing pages return HTTP 404, not a 5xx error.",
+        )
+    elif 300 <= code < 400:
+        result.update(
+            proper_404_status="Needs Work",
+            proper_404_detail=f"Test URL returned HTTP {code} (redirect) instead of a 404.",
+            proper_404_recommendation="Return HTTP 404 for missing pages instead of redirecting.",
+        )
+    else:
+        result.update(
+            proper_404_status="Needs Work",
+            proper_404_detail=f"Test URL returned HTTP {code} instead of a clean 404.",
+            proper_404_recommendation="Return HTTP 404 (or 410) for missing pages.",
+        )
+    return result
+
+
 # --------------------------------------------------------------------------- #
 # Crawl orchestration (bounded concurrency, bounded memory)
 # --------------------------------------------------------------------------- #
@@ -506,6 +532,9 @@ async def crawl_site(
 
         await asyncio.gather(*(fetch_one(u) for u in urls))
 
+        # Backend-side Proper 404 check (request a URL that should not exist).
+        four04 = await probe_404(client, website)
+
     # Demote template links that repeat across most pages (non-semantic menus/footers).
     mark_sitewide_links(pages)
 
@@ -536,5 +565,11 @@ async def crawl_site(
         "performance_score": psi_site.get("performance_score"),
         "robots_txt_exists": meta.get("robots_txt_exists"),
         "robots_summary": "robots.txt is reachable." if meta.get("robots_txt_exists") else "robots.txt was not reachable.",
+        "proper_404_url": four04.get("proper_404_url"),
+        "proper_404_status_code": four04.get("proper_404_status_code"),
+        "proper_404_final_url": four04.get("fake_404_final_url"),
+        "proper_404_status": four04.get("proper_404_status"),
+        "proper_404_detail": four04.get("proper_404_detail"),
+        "proper_404_recommendation": four04.get("proper_404_recommendation"),
     }
     return pages, site_meta
