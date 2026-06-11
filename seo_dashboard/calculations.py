@@ -379,8 +379,16 @@ def infer_page_kind(page: dict[str, Any] | None) -> str:
     return "page"
 
 
+# Technical/structural sub-types that are not meaningful "page schema" for the report
+# (e.g. PropertyValueSpecification lives inside a SearchAction, not a real content type).
+_SCHEMA_IGNORED_TYPES = {
+    "propertyvaluespecification", "entrypoint", "searchaction", "readaction",
+    "listitem", "propertyvalue", "quantitativevalue",
+}
+
+
 def detect_schema_types(raw_html: str | None) -> list[str]:
-    """Return the distinct schema.org @type values found in JSON-LD + microdata."""
+    """Return the distinct meaningful schema.org @type values found in JSON-LD + microdata."""
     if not raw_html:
         return []
     types: list[str] = []
@@ -388,7 +396,7 @@ def detect_schema_types(raw_html: str | None) -> list[str]:
     def _add(value: Any) -> None:
         if isinstance(value, str):
             name = value.rsplit("/", 1)[-1].strip()
-            if name and name not in types:
+            if name and name.lower() not in _SCHEMA_IGNORED_TYPES and name not in types:
                 types.append(name)
         elif isinstance(value, list):
             for item in value:
@@ -417,6 +425,65 @@ def detect_schema_types(raw_html: str | None) -> list[str]:
     for m in re.findall(r'itemtype\s*=\s*["\']https?://schema\.org/([A-Za-z]+)["\']', raw_html, re.I):
         _add(m)
     return types
+
+
+# --- internal link / anchor scoring ------------------------------------------
+GENERIC_ANCHORS = {
+    "click here", "read more", "here", "more", "shop now", "learn more", "see more",
+    "view", "view all", "details", "more info", "buy now", "shop", "link",
+    "ansehen", "mehr", "hier", "kaufen", "jetzt kaufen", "mehr erfahren", "weiterlesen",
+    "zum produkt", "zum shop", "jetzt entdecken", "entdecken", "mehr lesen", "weiter",
+}
+
+
+def is_generic_anchor(anchor: str) -> bool:
+    a = re.sub(r"\s+", " ", str(anchor or "").strip().lower())
+    return (not a) or a in GENERIC_ANCHORS or (len(a) <= 2)
+
+
+def score_anchor(anchor: str, context: str, keyword: str, topic: str = "") -> dict[str, Any]:
+    """Score one internal link's anchor against a page's current keyword + topic.
+
+    Returns {match_type, score, status, recommendation}. Match types:
+    Exact keyword match / Partial keyword match / Related term match /
+    Generic anchor / Irrelevant anchor.
+    """
+    anchor_l = re.sub(r"\s+", " ", str(anchor or "").strip().lower())
+    context_l = str(context or "").lower()
+    kw = str(keyword or "").strip().lower()
+    kw_tokens = [t for t in meaningful_words(kw) if len(t) >= 3]
+    anchor_tokens = set(meaningful_words(anchor_l))
+    spec = PRODUCT_GROUPS.get(topic or "")
+    topic_terms = (spec["page_terms"] if spec else [])
+
+    context_support = bool(kw_tokens) and any(t in context_l for t in kw_tokens)
+    if not context_support and topic_terms:
+        context_support = any(t in context_l for t in topic_terms)
+
+    if kw and (re.search(rf"\b{re.escape(kw)}\b", anchor_l) or kw in anchor_l.replace(" ", "")):
+        match_type, score = "Exact keyword match", 95
+        rec = "Good anchor. Keep it natural and avoid repeating this exact anchor everywhere."
+    elif kw_tokens and any(any(tok in word for word in anchor_tokens) for tok in kw_tokens):
+        overlap = sum(1 for tok in kw_tokens if any(tok in word for word in anchor_tokens))
+        match_type = "Partial keyword match"
+        score = min(85, 55 + 15 * overlap)
+        rec = f"Anchor partially supports “{keyword}”. Consider a fuller descriptive anchor."
+    elif topic_terms and any(any(t in word for word in anchor_tokens) for t in topic_terms):
+        match_type, score = "Related term match", 50
+        rec = f"Anchor is topically related. Where natural, include “{keyword}” in 1–2 anchors."
+    elif is_generic_anchor(anchor_l):
+        match_type, score = "Generic anchor", 15
+        shown = anchor_l or "(empty)"
+        rec = f"Replace the generic anchor “{shown}” with a descriptive anchor close to “{keyword or 'the page topic'}”."
+    else:
+        match_type, score = "Irrelevant anchor", 25
+        rec = f"Anchor does not reflect this page's keyword “{keyword or 'Not Available'}”. Use a descriptive, relevant anchor."
+
+    if context_support and score < 95:
+        score = min(95, score + 10)
+
+    status = "Healthy" if score >= 50 else "Needs Work"
+    return {"match_type": match_type, "score": score, "status": status, "recommendation": rec}
 
 
 def schema_status(raw_html: str | None, page: dict[str, Any] | None = None) -> tuple[str, str, str]:

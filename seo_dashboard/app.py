@@ -25,11 +25,13 @@ from .calculations import (
     mobile_status,
     readability_status,
     schema_status,
+    score_anchor,
     select_keyword,
     status_from_ratio,
     text_html_ratio,
 )
-from .crawler import crawl_site
+from .crawler import crawl_site, mark_sitewide_links
+from .pdf import simple_pdf
 from .db import DEFAULT_DB_PATH, connect, init_db, insert_returning_id, row_to_dict, rows_to_dicts
 
 
@@ -114,6 +116,8 @@ class LinkIn(BaseModel):
     target_url: str | None = None
     anchor_text: str | None = None
     is_internal: bool = True
+    anchor_context: str | None = None
+    in_content: bool = True
 
 
 class ImageIn(BaseModel):
@@ -281,21 +285,26 @@ def _persist_payload(payload: IngestPayload) -> tuple[int, int, int]:
 
         page_count = 0
         task_count = 0
-        incoming_index = build_incoming_index(pg.model_dump() for pg in payload.pages)
-        for page in payload.pages:
-            page_dict = page.model_dump()
+        page_dicts = [pg.model_dump() for pg in payload.pages]
+        mark_sitewide_links(page_dicts)
+        incoming_index = build_incoming_index(page_dicts)
+        records: list[dict[str, Any]] = []
+        for page, page_dict in zip(payload.pages, page_dicts):
             page_id = insert_page(conn, run_id, page_dict)
             visible_text = clean_text(page.visible_text) or clean_text(page.raw_html)
             raw_html = page.raw_html or ""
             insert_snapshot(conn, page_id, visible_text, raw_html)
-            insert_links(conn, page_id, page.internal_links)
+            insert_links(conn, page_id, [LinkIn(**l) for l in page_dict.get("internal_links") or []])
             insert_images(conn, page_id, page.images)
-            task_count += compute_and_insert_checks(
+            result = compute_and_insert_checks(
                 conn, run_id, page_id, page_dict, visible_text, raw_html, keyword_rows, project_context,
                 incoming_links=incoming_index.get(_norm_url(page_dict.get("url")), []),
             )
+            task_count += result["tasks"]
+            records.append({"page_id": page_id, "page": page_dict, "keyword": result["keyword"], "topic": result["topic"]})
             page_count += 1
 
+        insert_link_evidence(conn, run_id, records)
         update_summary(conn, run_id)
         conn.commit()
     return run_id, page_count, task_count
@@ -324,9 +333,10 @@ class CrawlRequest(BaseModel):
     pagespeed_sample: int = 5
 
 
-def _create_crawl_run(req: "CrawlRequest", background_tasks: BackgroundTasks, owner_user_id: int | None = None) -> int:
-    """Create the project+run rows and schedule the background full-site crawl.
-    Shared by the n8n /crawl API and the in-dashboard New Audit form."""
+def _create_crawl_run(req: "CrawlRequest", background_tasks: BackgroundTasks, owner_user_id: int | None = None,
+                      keyword_file_name: str | None = None) -> int:
+    """Create the project+run rows (incl. the audit-settings snapshot) and schedule the
+    background full-site crawl. Shared by the n8n /crawl API and the dashboard form."""
     website = req.project.domain or req.project.name
     init_db(DB_PATH)
     run = req.run or RunIn()
@@ -339,11 +349,31 @@ def _create_crawl_run(req: "CrawlRequest", background_tasks: BackgroundTasks, ow
         run.phases_completed = ["web_health", "page_health", "keyword", "readability"]
     run.status = "running"
 
+    settings = {
+        "website": website,
+        "website_niche": req.project.website_niche,
+        "website_type": req.project.website_type,
+        "target_market": req.project.target_market,
+        "target_language": req.project.target_language,
+        "description": req.project.description,
+        "concept": req.project.concept,
+        "competitor_suggestions": req.project.competitor_suggestions,
+        "keyword_suggestions": req.project.keyword_suggestions,
+        "max_pages": req.max_pages,
+        "pagespeed_enabled": bool(req.pagespeed_api_key),
+        "keyword_file_name": keyword_file_name,
+        "keyword_rows_count": len(req.keyword_data),
+    }
+
     with connect(DB_PATH) as conn:
         project_id = upsert_project(conn, req.project, owner_user_id=owner_user_id)
         previous_run_id = get_previous_run_id(conn, project_id)
         run_id = create_run(conn, project_id, previous_run_id, run, None)
         insert_keyword_data(conn, run_id, req.keyword_data)
+        conn.execute(
+            "UPDATE runs SET settings_json = ?, keyword_file_name = ?, keyword_rows_count = ?, created_by_user_id = ? WHERE id = ?",
+            (json.dumps(settings), keyword_file_name, len(req.keyword_data), owner_user_id, run_id),
+        )
         conn.commit()
 
     background_tasks.add_task(_run_crawl_job, run_id, req)
@@ -387,6 +417,7 @@ async def _run_crawl_job(run_id: int, req: CrawlRequest) -> None:
 
         incoming_index = build_incoming_index(pages_raw)
         with connect(DB_PATH) as conn:
+            records: list[dict[str, Any]] = []
             for p in pages_raw:
                 page = PageIn(**{k: v for k, v in p.items() if k in page_fields})
                 page_dict = page.model_dump()
@@ -396,10 +427,12 @@ async def _run_crawl_job(run_id: int, req: CrawlRequest) -> None:
                 insert_snapshot(conn, page_id, visible_text, raw_html)
                 insert_links(conn, page_id, page.internal_links)
                 insert_images(conn, page_id, page.images)
-                compute_and_insert_checks(
+                result = compute_and_insert_checks(
                     conn, run_id, page_id, page_dict, visible_text, raw_html, keyword_rows, project_context,
                     incoming_links=incoming_index.get(_norm_url(page_dict.get("url")), []),
                 )
+                records.append({"page_id": page_id, "page": page_dict, "keyword": result["keyword"], "topic": result["topic"]})
+            insert_link_evidence(conn, run_id, records)
             update_summary(conn, run_id)
             conn.execute(
                 "UPDATE runs SET status='complete', completed_at=?, site_health_json=? WHERE id=?",
@@ -560,8 +593,9 @@ def insert_snapshot(conn, page_id: int, visible_text: str, raw_html: str) -> Non
 def insert_links(conn, page_id: int, links: list[LinkIn]) -> None:
     for link in links:
         conn.execute(
-            "INSERT INTO internal_links (page_id, target_url, anchor_text, is_internal) VALUES (?, ?, ?, ?)",
-            (page_id, link.target_url, link.anchor_text, 1 if link.is_internal else 0),
+            "INSERT INTO internal_links (page_id, target_url, anchor_text, is_internal, anchor_context, in_content) VALUES (?, ?, ?, ?, ?, ?)",
+            (page_id, link.target_url, link.anchor_text, 1 if link.is_internal else 0,
+             link.anchor_context, 1 if link.in_content else 0),
         )
 
 
@@ -571,6 +605,55 @@ def insert_images(conn, page_id: int, images: list[ImageIn]) -> None:
             "INSERT INTO images (page_id, src, alt, title) VALUES (?, ?, ?, ?)",
             (page_id, image.src, image.alt, image.title),
         )
+
+
+def insert_link_evidence(conn, run_id: int, records: list[dict[str, Any]]) -> None:
+    """Second pass after all pages of a run are inserted: store one evidence row per
+    content link, twice — once for the SOURCE page (Outgoing, scored against the source
+    page's keyword) and once for the TARGET page (Incoming, scored against the target
+    page's keyword). records = [{page_id, page, keyword, topic}, ...]."""
+    by_url = {_norm_url(r["page"].get("url")): r for r in records}
+
+    def _store(owner: dict[str, Any], direction: str, source: dict[str, Any] | None, target: dict[str, Any] | None,
+               source_url: str, target_url: str, link: dict[str, Any]) -> None:
+        verdict = score_anchor(
+            str(link.get("anchor_text") or ""), str(link.get("anchor_context") or ""),
+            owner["keyword"], owner["topic"],
+        )
+        conn.execute(
+            """
+            INSERT INTO internal_link_evidence (
+                run_id, page_id, direction, source_page_id, target_page_id, source_url,
+                target_url, anchor_text, anchor_context, keyword, match_type, score,
+                status, recommendation, boilerplate_excluded
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+            """,
+            (
+                run_id, owner["page_id"], direction,
+                source["page_id"] if source else None,
+                target["page_id"] if target else None,
+                source_url, target_url,
+                link.get("anchor_text"), link.get("anchor_context"),
+                owner["keyword"] or None,
+                verdict["match_type"], verdict["score"], verdict["status"], verdict["recommendation"],
+            ),
+        )
+
+    per_page_cap = 150
+    stored: dict[int, int] = {}
+    for rec in records:
+        source_url = str(rec["page"].get("url") or "")
+        for link in content_links(rec["page"]):
+            target_url = str(link.get("target_url") or "")
+            target_rec = by_url.get(_norm_url(target_url))
+            if target_rec is rec:
+                continue
+            if stored.get(rec["page_id"], 0) < per_page_cap:
+                _store(rec, "Outgoing", rec, target_rec, source_url, target_url, link)
+                stored[rec["page_id"]] = stored.get(rec["page_id"], 0) + 1
+            if target_rec and stored.get(target_rec["page_id"], 0) < per_page_cap:
+                _store(target_rec, "Incoming", rec, target_rec, source_url, target_url, link)
+                stored[target_rec["page_id"]] = stored.get(target_rec["page_id"], 0) + 1
 
 
 def as_number(value: Any) -> float | None:
@@ -655,55 +738,76 @@ def _norm_url(u: Any) -> str:
     return s
 
 
+def content_links(page: dict[str, Any]) -> list[dict[str, Any]]:
+    """Internal links that live in real page content (boilerplate/nav/footer excluded)."""
+    return [
+        l for l in (page.get("internal_links") or [])
+        if l.get("is_internal", True) and l.get("in_content", True)
+    ]
+
+
 def build_incoming_index(pages: Any) -> dict[str, list[dict[str, Any]]]:
-    """Map each page URL -> list of {from, anchor} incoming INTERNAL links across the run."""
+    """Map each page URL -> incoming CONTENT links {from, anchor, context} across the run.
+    Header/footer/nav/menu links are excluded — only content-body links count."""
     index: dict[str, list[dict[str, Any]]] = {}
     for pg in pages:
         src = pg.get("url")
-        for link in (pg.get("internal_links") or []):
-            if not link.get("is_internal", True):
-                continue
+        for link in content_links(pg):
             target = _norm_url(link.get("target_url"))
-            if not target:
+            if not target or target == _norm_url(src):
                 continue
-            index.setdefault(target, []).append({"from": src, "anchor": link.get("anchor_text")})
+            index.setdefault(target, []).append({
+                "from": src,
+                "anchor": link.get("anchor_text"),
+                "context": link.get("anchor_context"),
+            })
     return index
 
 
-def internal_anchor_check(page: dict[str, Any], keyword: str, incoming: list[dict[str, Any]] | None = None) -> tuple[str, str, str]:
-    """Evidence-rich internal-link check against the CURRENT keyword.
-    Shows outgoing links, incoming links, sample anchor texts, and how many support the keyword."""
+def internal_anchor_check(page: dict[str, Any], keyword: str, incoming: list[dict[str, Any]] | None = None, topic: str = "") -> tuple[str, str, str]:
+    """Content-link evidence summary against the CURRENT keyword.
+
+    Counts only content-body links (boilerplate excluded). Flags isolated pages
+    (no incoming content links), generic anchors, and over-optimized exact anchors.
+    The full per-link table lives in the Internal Link Evidence section."""
     incoming = incoming or []
-    out_links = page.get("internal_links") or []
-    out_internal = [l for l in out_links if l.get("is_internal", True)]
-    out_count = len(out_internal)
+    out_content = content_links(page)
+    out_count = len(out_content)
     in_count = len(incoming)
-    in_anchors = [str(i.get("anchor") or "").strip() for i in incoming if str(i.get("anchor") or "").strip()]
-    out_anchors = [str(l.get("anchor_text") or "").strip() for l in out_internal if str(l.get("anchor_text") or "").strip()]
-    sample = list(dict.fromkeys(in_anchors)) or list(dict.fromkeys(out_anchors))
-    sample = sample[:5]
+    in_anchors = [str(i.get("anchor") or "").strip() for i in incoming]
+    out_anchors = [str(l.get("anchor_text") or "").strip() for l in out_content]
 
     has_kw = bool(keyword) and keyword not in ("Not Available", "Keyword Gap")
-    kw_tokens = set(meaningful_words(keyword)) if has_kw else set()
-    supporting = 0
-    if kw_tokens:
-        for a in in_anchors + out_anchors:
-            if kw_tokens & set(meaningful_words(a)):
-                supporting += 1
+    scored_in = [score_anchor(a, str(i.get("context") or ""), keyword if has_kw else "", topic) for a, i in zip(in_anchors, incoming)]
+    supporting = [a for a, s in zip(in_anchors, scored_in) if s["match_type"] in ("Exact keyword match", "Partial keyword match")]
+    exact_in = [s for s in scored_in if s["match_type"] == "Exact keyword match"]
+    generic_out = [a for a in out_anchors if a and score_anchor(a, "", "", "")["match_type"] == "Generic anchor"]
+    examples = [a for a in dict.fromkeys(supporting) if a][:3] or [a for a in dict.fromkeys(in_anchors) if a][:3]
 
-    detail = f"{out_count} outgoing internal link(s) on this page; {in_count} internal link(s) point to this page."
-    if sample:
-        detail += " Anchor texts include: " + ", ".join(f"“{a}”" for a in sample) + "."
+    detail = f"{in_count} incoming content link(s) point to this page; {out_count} outgoing content link(s) on this page (header/footer/navigation excluded)."
     if has_kw:
-        detail += f" {supporting} anchor(s) support the current keyword “{keyword}”."
+        detail += f" {len(supporting)} anchor(s) support the current keyword “{keyword}”."
+    if examples:
+        detail += " Examples: " + ", ".join(f"“{a}”" for a in examples) + "."
+    if generic_out:
+        detail += f" {len(generic_out)} outgoing anchor(s) are generic (e.g. “{generic_out[0]}”)."
 
-    if in_count == 0 and out_count == 0:
-        return "Needs Work", detail, "Add internal links to and from this page using descriptive anchors related to the current keyword."
+    if in_count == 0:
+        return (
+            "Critical",
+            detail + " No content-body internal links point to this page — it may be isolated from the main content structure.",
+            f"Add 2–4 internal links from related content pages using descriptive anchors close to “{keyword or 'the page topic'}”.",
+        )
     if not has_kw:
         return "Needs Work", detail, "Assign a clear focus keyword, then align internal anchor text to it."
-    if supporting == 0:
-        return "Needs Work", detail, f"Add internal links whose anchor text includes “{keyword}” so this page's topic is reinforced."
-    return "Healthy", detail, "Keep internal anchors descriptive and aligned with the current keyword."
+    if not supporting:
+        return "Needs Work", detail, f"Add internal links from related pages whose anchor text includes “{keyword}”, and replace generic anchors with descriptive ones."
+    if in_count >= 5 and len(exact_in) / max(1, in_count) > 0.8:
+        return "Needs Work", detail + " Most incoming anchors repeat the exact keyword.", f"Keep anchors natural — vary the wording instead of repeating “{keyword}” in every link."
+    rec = "Keep anchors natural and descriptive."
+    if generic_out:
+        rec = "Replace generic anchors like " + f"“{generic_out[0]}”" + " with descriptive anchors; otherwise keep anchors natural."
+    return "Healthy", detail, rec
 
 
 def text_relevance_check(visible_text: str, page: dict[str, Any], project_context: dict[str, Any], keyword: str = "") -> tuple[str, str, str]:
@@ -740,7 +844,7 @@ def text_relevance_check(visible_text: str, page: dict[str, Any], project_contex
     return "Needs Work", detail, "Add page copy that clearly matches the business input (niche, market, language, concept) and the current keyword."
 
 
-def compute_and_insert_checks(conn, run_id: int, page_id: int, page: dict[str, Any], visible_text: str, raw_html: str, keyword_rows: list[dict[str, Any]], project_context: dict[str, Any], incoming_links: list[dict[str, Any]] | None = None) -> int:
+def compute_and_insert_checks(conn, run_id: int, page_id: int, page: dict[str, Any], visible_text: str, raw_html: str, keyword_rows: list[dict[str, Any]], project_context: dict[str, Any], incoming_links: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     created_tasks = 0
     checks = []
 
@@ -869,8 +973,8 @@ def compute_and_insert_checks(conn, run_id: int, page_id: int, page: dict[str, A
         density_status = "Healthy" if (density["density"] is not None and 0.5 <= density["density"] <= 2.5) else "Needs Work"
     checks.append(("keyword_density", density["density"], density_status, density_detail, f"Use “{kw_display}” naturally in headings, opening copy, body text, anchors, and image text."))
 
-    # 4) Internal linking / anchors vs the CURRENT keyword (with incoming-link evidence)
-    anchor_status, anchor_detail, anchor_rec = internal_anchor_check(page, analysis_keyword, incoming_links)
+    # 4) Internal linking / anchors vs the CURRENT keyword (content links only)
+    anchor_status, anchor_detail, anchor_rec = internal_anchor_check(page, analysis_keyword, incoming_links, topic)
     checks.append(("internal_linking_anchors", None, anchor_status, anchor_detail, anchor_rec))
 
     # 5) Image alt / title vs the CURRENT keyword
@@ -953,7 +1057,7 @@ def compute_and_insert_checks(conn, run_id: int, page_id: int, page: dict[str, A
                 ),
             )
             created_tasks += 1
-    return created_tasks
+    return {"tasks": created_tasks, "keyword": analysis_keyword, "topic": topic}
 
 
 # Direction of "better" for numeric checks, so a change is labelled correctly
@@ -1391,6 +1495,8 @@ def html_page(title: str, body: str) -> HTMLResponse:
             .btn {{ display: inline-block; background: #0b57d0; color: #fff; padding: 9px 16px; border-radius: 6px; text-decoration: none; font-size: 14px; font-weight: 600; }}
             .btn:hover {{ background: #0944a8; }}
             .btn.secondary {{ background: #fff; color: #0b57d0; border: 1px solid #0b57d0; }}
+            .btn.small {{ padding: 5px 10px; font-size: 12px; }}
+            td.actions {{ white-space: nowrap; }}
             .fld {{ display: flex; flex-direction: column; margin: 10px 0; }}
             .fld > span {{ font-size: 13px; color: #444; margin-bottom: 4px; }}
             .fld input, .fld textarea {{ padding: 9px; border: 1px solid #ccc; border-radius: 6px; font-size: 14px; font-family: inherit; }}
@@ -1556,7 +1662,7 @@ def home():
         runs = rows_to_dicts(conn.execute(
             """
             SELECT r.id, r.project_id, r.status, r.created_at,
-                   s.total_pages, s.open_tasks, s.healthy_count, s.needs_work_count, s.critical_count
+                   s.total_pages, s.open_tasks, s.healthy_count, s.needs_work_count, s.critical_count, s.avg_readability_score
             FROM runs r LEFT JOIN run_summary s ON s.run_id = r.id
             ORDER BY r.id DESC
             """
@@ -1571,29 +1677,23 @@ def home():
         prs = runs_by_project.get(p["id"], [])
         latest = prs[0] if prs else None
         health = _project_health(latest)
-        last_cell = (
-            f"<a href='/runs/{latest['id']}'>Run {latest['id']}</a> · {safe(latest['created_at'])}"
-            if latest else "<span class='muted'>No audits yet</span>"
-        )
+        last_date = safe(latest["created_at"]) if latest else "<span class='muted'>Never</span>"
         open_tasks = latest.get("open_tasks") if latest else None
         pages = latest.get("total_pages") if latest else None
+        readability = latest.get("avg_readability_score") if latest else None
         project_rows += (
             f"<tr class='frow' data-f='{filter_tag(health)}'>"
-            f"<td><a href='/projects/{p['id']}'>{safe(p['domain'])}</a></td>"
-            f"<td>{len(prs)}</td><td>{last_cell}</td>"
+            f"<td><a href='/projects/{p['id']}'><strong>{safe(site_name(p['domain']))}</strong></a></td>"
             f"<td><span class='pill {status_class(health)}'>{safe(health)}</span></td>"
+            f"<td>{last_date}</td>"
             f"<td>{safe(pages if pages is not None else 0)}</td>"
-            f"<td>{safe(open_tasks if open_tasks is not None else 0)}</td></tr>"
+            f"<td>{safe(open_tasks if open_tasks is not None else 0)}</td>"
+            f"<td>{safe(readability if readability is not None else 'Not Available')}</td>"
+            f"<td class='actions'><a class='btn small secondary' href='/projects/{p['id']}'>Open</a> "
+            f"<a class='btn small' href='/audits/new?project_id={p['id']}'>Re-crawl</a></td></tr>"
         )
     if not projects:
-        project_rows = "<tr><td colspan='6' class='muted'>No websites yet. Click “New Audit” to crawl your first site.</td></tr>"
-
-    recent = "".join(
-        f"<tr class='frow'><td><a href='/runs/{r['id']}'>Run {r['id']}</a></td>"
-        f"<td>{safe(r['created_at'])}</td><td><span class='pill {status_class(_project_health(r))}'>{safe(_project_health(r))}</span></td>"
-        f"<td>{safe(r.get('total_pages') or 0)}</td><td>{safe(r.get('open_tasks') or 0)}</td></tr>"
-        for r in runs[:15]
-    ) or "<tr><td colspan='5' class='muted'>No runs yet.</td></tr>"
+        project_rows = "<tr><td colspan='7' class='muted'>No websites yet. Click “New Audit” to crawl your first site.</td></tr>"
 
     body = f"""
     <div class='page-head'>
@@ -1601,11 +1701,7 @@ def home():
       <a class='btn' href='/audits/new'>+ New Audit</a>
     </div>
     {filter_bar('projects', STATUS_FILTERS)}
-    <table id='projects'><tr><th>Website</th><th>Audits</th><th>Latest run</th><th>Health</th><th>Pages</th><th>Open Tasks</th></tr>{project_rows}</table>
-    <div class='section'>
-      <div class='section-header'><h3>Recent runs</h3></div>
-      <table id='recent'><tr><th>Run</th><th>Date</th><th>Health</th><th>Pages</th><th>Open Tasks</th></tr>{recent}</table>
-    </div>
+    <table id='projects'><tr><th>Website</th><th>Health</th><th>Last crawl</th><th>Pages</th><th>Open Tasks</th><th>Avg Readability</th><th>Actions</th></tr>{project_rows}</table>
     """
     return html_page("Websites", body)
 
@@ -1629,34 +1725,60 @@ def project_detail(project_id: int):
     def info(label: str, value: Any) -> str:
         return f"<div class='card'><strong>{escape(label)}</strong><span class='kpi' style='font-size:16px'>{safe(value or 'Not set')}</span></div>"
 
-    run_rows = "".join(
+    latest = runs[0] if runs else None
+    latest_health = _project_health(latest)
+
+    if latest:
+        latest_summary = f"""
+        <div class='section'>
+          <div class='section-header'><h3>Latest audit</h3>
+            <span class='pill {status_class(latest_health)}'>{safe(latest_health)}</span></div>
+          <div class='cards'>
+            {info('Crawled', latest['created_at'])}
+            {info('Pages', latest.get('total_pages') or 0)}
+            {info('Open tasks', latest.get('open_tasks') or 0)}
+            {info('Avg readability', latest.get('avg_readability_score') if latest.get('avg_readability_score') is not None else 'Not Available')}
+          </div>
+          <p>
+            <a class='btn' href='/runs/{latest['id']}'>Open latest report</a>
+            <a class='btn secondary' href='/runs/{latest['id']}/settings'>View audit settings</a>
+            <a class='btn secondary' href='/runs/{latest['id']}/settings.pdf'>Download Audit Setup PDF</a>
+          </p>
+        </div>
+        """
+    else:
+        latest_summary = "<div class='section'><p class='muted'>No audits yet for this website — run the first one.</p></div>"
+
+    history_rows = "".join(
         f"<tr class='frow' data-f='{filter_tag(_project_health(r))}'>"
         f"<td><a href='/runs/{r['id']}'>Run {r['id']}</a></td><td>{safe(r['created_at'])}</td>"
         f"<td><span class='pill {status_class(_project_health(r))}'>{safe(_project_health(r))}</span></td>"
         f"<td>{safe(r.get('total_pages') or 0)}</td><td>{safe(r.get('open_tasks') or 0)}</td>"
-        f"<td>{safe(r.get('avg_readability_score') if r.get('avg_readability_score') is not None else 'Not Available')}</td></tr>"
+        f"<td>{safe(r.get('avg_readability_score') if r.get('avg_readability_score') is not None else 'Not Available')}</td>"
+        f"<td><a href='/runs/{r['id']}/settings'>Settings</a></td></tr>"
         for r in runs
-    ) or "<tr><td colspan='6' class='muted'>No audits yet for this website.</td></tr>"
+    )
 
     body = f"""
     <div class='page-head'>
-      <h1>{safe(project['domain'])}</h1>
-      <a class='btn' href='/audits/new?project_id={project_id}'>+ New Audit</a>
+      <h1>{safe(site_name(project['domain']))}</h1>
+      <a class='btn' href='/audits/new?project_id={project_id}'>↻ Re-crawl Website</a>
     </div>
-    <p><a href='/'>← All websites</a></p>
+    <p class='muted'><a href='/'>← All websites</a> · <a href='{safe(project['domain'])}' target='_blank' rel='noopener'>{safe(project['domain'])}</a></p>
     <div class='cards'>
       {info('Niche', project.get('website_niche'))}
       {info('Market', project.get('target_market'))}
       {info('Language', project.get('target_language'))}
       {info('Type', project.get('website_type'))}
     </div>
-    <div class='section'>
-      <div class='section-header'><h3>Audits ({len(runs)})</h3></div>
+    {latest_summary}
+    <details class='tree'>
+      <summary>Run history ({len(runs)})</summary>
       {filter_bar('pruns', STATUS_FILTERS)}
-      <table id='pruns'><tr><th>Run</th><th>Date</th><th>Health</th><th>Pages</th><th>Open Tasks</th><th>Avg Readability</th></tr>{run_rows}</table>
-    </div>
+      <table id='pruns'><tr><th>Run</th><th>Date</th><th>Health</th><th>Pages</th><th>Open Tasks</th><th>Avg Readability</th><th>Setup</th></tr>{history_rows}</table>
+    </details>
     """
-    return html_page(safe(project["domain"]), body)
+    return html_page(safe(site_name(project["domain"])), body)
 
 
 # --- New Audit (in-dashboard, triggers the Python crawler directly) ----------
@@ -1755,15 +1877,35 @@ def _split_list(value: str) -> list[str]:
     return [p.strip() for p in (value or "").replace("\n", ",").split(",") if p.strip()]
 
 
-def audit_form_page(project: dict[str, Any] | None = None, error: str = "") -> str:
+def audit_form_page(project: dict[str, Any] | None = None, error: str = "",
+                    last_settings: dict[str, Any] | None = None, prev_kw_count: int = 0) -> str:
     p = project or {}
-    val = lambda k, d="": escape(str(p.get(k) or d))  # noqa: E731
+    s = last_settings or {}
+    val = lambda k, d="": escape(str(p.get(k) or s.get(k) or d))  # noqa: E731
     err = f"<div class='err' style='background:#fdecea;color:#b3261e;padding:10px;border-radius:6px'>{escape(error)}</div>" if error else ""
     ps_note = "" if PAGESPEED_API_KEY else " <span class='muted'>(no PageSpeed key configured on server — will be skipped)</span>"
+    is_recrawl = bool(p.get("id"))
+    title = f"Re-crawl {escape(site_name(p.get('domain')))}" if is_recrawl else "New Audit"
+    intro = "<p class='muted'>Settings from the last audit are pre-filled — review and start, or adjust first.</p>" if is_recrawl else ""
+    competitors = escape(", ".join(s.get("competitor_suggestions") or []))
+    kw_suggest = escape(", ".join(s.get("keyword_suggestions") or []))
+    max_pages_v = escape(str(s.get("max_pages") or 1000))
+    ps_checked = "checked" if s.get("pagespeed_enabled") else ""
+    if prev_kw_count:
+        kw_note = (
+            f"<p class='muted'>📄 Previous keyword data available ({prev_kw_count} keywords"
+            + (f" from “{escape(str(s.get('keyword_file_name')))}”" if s.get("keyword_file_name") else "")
+            + ") — it is reused automatically unless you upload a new file or paste keywords.</p>"
+        )
+    else:
+        kw_note = ""
+    hidden_pid = f"<input type='hidden' name='project_id' value='{int(p['id'])}'>" if is_recrawl else ""
     return f"""
-    <div class='page-head'><h1>New Audit</h1><a class='btn secondary' href='/'>Cancel</a></div>
+    <div class='page-head'><h1>{title}</h1><a class='btn secondary' href='{f"/projects/{int(p['id'])}" if is_recrawl else "/"}'>Cancel</a></div>
+    {intro}
     {err}
     <form method='post' action='/audits/new' enctype='multipart/form-data' class='section' style='max-width:760px'>
+      {hidden_pid}
       <label class='fld'><span>Website URL *</span>
         <input name='website' required placeholder='https://example.com' value='{val("domain")}'></label>
       <div class='grid2'>
@@ -1775,28 +1917,51 @@ def audit_form_page(project: dict[str, Any] | None = None, error: str = "") -> s
       <label class='fld'><span>Description</span><input name='description' value='{val("description")}'></label>
       <label class='fld'><span>Concept</span><input name='concept' value='{val("concept")}'></label>
       <div class='grid2'>
-        <label class='fld'><span>Competitor suggestions (comma separated)</span><input name='competitor_suggestions'></label>
-        <label class='fld'><span>Keyword suggestions (comma separated)</span><input name='keyword_suggestions'></label>
+        <label class='fld'><span>Competitor suggestions (comma separated)</span><input name='competitor_suggestions' value='{competitors}'></label>
+        <label class='fld'><span>Keyword suggestions (comma separated)</span><input name='keyword_suggestions' value='{kw_suggest}'></label>
       </div>
+      {kw_note}
       <label class='fld'><span>Keyword file (CSV or XLSX, optional)</span><input type='file' name='keyword_file' accept='.csv,.tsv,.txt,.xlsx'></label>
       <label class='fld'><span>…or paste keywords (one per line: <em>keyword, volume</em>)</span><textarea name='keyword_text' rows='3'></textarea></label>
       <div class='grid2'>
-        <label class='fld'><span>Max pages</span><input name='max_pages' type='number' value='1000' min='1'></label>
+        <label class='fld'><span>Max pages</span><input name='max_pages' type='number' value='{max_pages_v}' min='1'></label>
         <label class='fld' style='flex-direction:row;align-items:center;gap:8px;margin-top:24px'>
-          <input type='checkbox' name='run_pagespeed' value='1' style='width:auto'> <span>Run PageSpeed (Core Web Vitals) — all pages, adds a few minutes{ps_note}</span></label>
+          <input type='checkbox' name='run_pagespeed' value='1' style='width:auto' {ps_checked}> <span>Run PageSpeed (Core Web Vitals) — all pages, adds a few minutes{ps_note}</span></label>
       </div>
-      <button class='btn' type='submit' style='margin-top:10px'>Start audit</button>
+      <button class='btn' type='submit' style='margin-top:10px'>{'Run audit now' if is_recrawl else 'Start audit'}</button>
     </form>
     """
 
 
+def _latest_run_settings(conn, project_id: int) -> tuple[dict[str, Any], int, int | None]:
+    """(last settings dict, keyword row count, latest run id) for a project's newest run."""
+    row = conn.execute(
+        "SELECT id, settings_json, keyword_rows_count FROM runs WHERE project_id = ? ORDER BY id DESC LIMIT 1",
+        (project_id,),
+    ).fetchone()
+    if not row:
+        return {}, 0, None
+    r = row_to_dict(row) or {}
+    try:
+        settings = json.loads(r.get("settings_json") or "{}")
+    except Exception:
+        settings = {}
+    return settings, int(r.get("keyword_rows_count") or 0), int(r["id"])
+
+
 @app.get("/audits/new", response_class=HTMLResponse)
 def new_audit_form(project_id: int | None = None):
-    project = None
+    project, last_settings, prev_kw = None, {}, 0
     if project_id:
         with connect(DB_PATH) as conn:
             project = row_to_dict(conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone())
-    return html_page("New Audit", audit_form_page(project))
+            if project:
+                last_settings, prev_kw, _ = _latest_run_settings(conn, project_id)
+                if not prev_kw:  # settings may predate the snapshot column — count directly
+                    latest = conn.execute("SELECT id FROM runs WHERE project_id = ? ORDER BY id DESC LIMIT 1", (project_id,)).fetchone()
+                    if latest:
+                        prev_kw = conn.execute("SELECT COUNT(*) AS c FROM keyword_data WHERE run_id = ?", (latest["id"],)).fetchone()["c"]
+    return html_page("New Audit", audit_form_page(project, last_settings=last_settings, prev_kw_count=prev_kw))
 
 
 @app.post("/audits/new")
@@ -1815,6 +1980,7 @@ async def create_audit(
     keyword_text: str = Form(""),
     max_pages: str = Form("1000"),
     run_pagespeed: str = Form(""),
+    project_id: str = Form(""),
     keyword_file: UploadFile | None = File(None),
 ):
     site = website.strip()
@@ -1825,12 +1991,29 @@ async def create_audit(
     host = urlparse(site).hostname or site
 
     keyword_rows: list[dict[str, Any]] = []
+    keyword_file_name: str | None = None
     if keyword_file is not None and keyword_file.filename:
         try:
             keyword_rows = _parse_keyword_file(keyword_file.filename, await keyword_file.read())
+            keyword_file_name = keyword_file.filename
         except Exception:
             keyword_rows = []
     keyword_rows += _parse_keyword_text(keyword_text)
+
+    # Re-crawl convenience: when no new keyword data is provided, reuse the previous
+    # run's keyword rows (and remember which file they originally came from).
+    if not keyword_rows and project_id.strip().isdigit():
+        with connect(DB_PATH) as conn:
+            settings, _, latest_run_id = _latest_run_settings(conn, int(project_id))
+            if latest_run_id:
+                prev = rows_to_dicts(conn.execute(
+                    """SELECT keyword, country, language, monthly_search_volume, trend_3_month,
+                              yoy_trend, competition, bid_range, category_target, source
+                       FROM keyword_data WHERE run_id = ?""",
+                    (latest_run_id,),
+                ).fetchall())
+                keyword_rows = [{k: v for k, v in r.items() if v is not None} for r in prev]
+                keyword_file_name = settings.get("keyword_file_name") or ("previous run keywords" if keyword_rows else None)
 
     try:
         max_pages_n = max(1, int(max_pages))
@@ -1854,8 +2037,94 @@ async def create_audit(
     )
     user = getattr(request.state, "user", None)
     owner_id = int(user["id"]) if user else None
-    run_id = _create_crawl_run(req, background_tasks, owner_user_id=owner_id)
+    run_id = _create_crawl_run(req, background_tasks, owner_user_id=owner_id, keyword_file_name=keyword_file_name)
     return RedirectResponse(f"/runs/{run_id}", status_code=303)
+
+
+# --- Audit settings snapshot (view + PDF) -------------------------------------
+def _load_run_settings(run_id: int) -> tuple[dict[str, Any], dict[str, Any], list[tuple[str, Any]]]:
+    """(run, project, [(label, value), ...]) for the audit-setup snapshot of a run."""
+    with connect(DB_PATH) as conn:
+        run = row_to_dict(conn.execute(
+            "SELECT r.*, p.domain, p.id AS pid FROM runs r JOIN projects p ON p.id = r.project_id WHERE r.id = ?",
+            (run_id,),
+        ).fetchone())
+        if not run:
+            raise HTTPException(status_code=404, detail="Run not found")
+        project = row_to_dict(conn.execute("SELECT * FROM projects WHERE id = ?", (run["pid"],)).fetchone()) or {}
+        kw_count = run.get("keyword_rows_count")
+        if kw_count is None:
+            kw_count = conn.execute("SELECT COUNT(*) AS c FROM keyword_data WHERE run_id = ?", (run_id,)).fetchone()["c"]
+        started_by = None
+        if run.get("created_by_user_id"):
+            u = auth.get_user_by_id(conn, int(run["created_by_user_id"]))
+            started_by = (u.get("name") or u.get("email")) if u else None
+
+    try:
+        s = json.loads(run.get("settings_json") or "{}")
+    except Exception:
+        s = {}
+
+    def pick(key: str) -> Any:  # snapshot first, then live project fields (older runs)
+        return s.get(key) if s.get(key) not in (None, "", []) else project.get(key)
+
+    rows: list[tuple[str, Any]] = [
+        ("Website URL", s.get("website") or project.get("domain")),
+        ("Audit date", run.get("created_at")),
+        ("Run ID", f"Run {run_id}" + (f" (external: {run.get('external_run_id')})" if run.get("external_run_id") else "")),
+        ("Started by", started_by or "Not recorded"),
+        ("Niche", pick("website_niche")),
+        ("Type", pick("website_type")),
+        ("Target market", pick("target_market")),
+        ("Target language", pick("target_language")),
+        ("Description", pick("description")),
+        ("Concept", pick("concept")),
+        ("Competitor suggestions", ", ".join(s.get("competitor_suggestions") or []) or None),
+        ("Keyword suggestions", ", ".join(s.get("keyword_suggestions") or []) or None),
+        ("Keyword file", run.get("keyword_file_name") or s.get("keyword_file_name")),
+        ("Keyword rows", kw_count),
+        ("Max pages", s.get("max_pages") or run.get("crawl_limit")),
+        ("PageSpeed enabled", ("Yes" if s.get("pagespeed_enabled") else "No") if s else "Not recorded"),
+    ]
+    return run, project, rows
+
+
+@app.get("/runs/{run_id}/settings", response_class=HTMLResponse)
+def run_settings(run_id: int):
+    run, project, rows = _load_run_settings(run_id)
+    note = "" if run.get("settings_json") else "<p class='muted'>This audit predates settings snapshots — values shown are the website's saved settings.</p>"
+    table = "".join(
+        f"<tr><td style='width:240px'><strong>{escape(label)}</strong></td><td>{safe(value if value not in (None, '') else 'Not set')}</td></tr>"
+        for label, value in rows
+    )
+    body = f"""
+    <div class='page-head'>
+      <h1>Audit Settings · Run {run_id}</h1>
+      <a class='btn' href='/runs/{run_id}/settings.pdf'>Download Audit Setup PDF</a>
+    </div>
+    <p class='muted'><a href='/projects/{run['pid']}'>← {safe(site_name(run['domain']))}</a> · <a href='/runs/{run_id}'>Open report</a></p>
+    {note}
+    <div class='section'><table>{table}</table></div>
+    """
+    return html_page(f"Audit Settings · Run {run_id}", body)
+
+
+@app.get("/runs/{run_id}/settings.pdf")
+def run_settings_pdf(run_id: int):
+    from fastapi.responses import Response
+
+    run, project, rows = _load_run_settings(run_id)
+    name = site_name(run.get("domain"))
+    pdf_bytes = simple_pdf(
+        f"SEO Audit Setup · {name}",
+        f"Run {run_id} · {run.get('created_at') or ''} · generated by SEO Dashboard",
+        rows,
+    )
+    return Response(
+        pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="audit-setup-{name}-run{run_id}.pdf"'},
+    )
 
 
 @app.get("/runs/{run_id}", response_class=HTMLResponse)
@@ -1973,7 +2242,8 @@ def run_overview(run_id: int):
         f"""
         <div class='report-head'>
           <h1 class='report-title'>{safe(site_name(run['domain']))}</h1>
-          <p class='muted'>SEO Audit &middot; Run {safe(run_id)} &middot; <a href='{safe(run['domain'])}' target='_blank' rel='noopener'>{safe(run['domain'])}</a></p>
+          <p class='muted'>SEO Audit &middot; Run {safe(run_id)} &middot; <a href='{safe(run['domain'])}' target='_blank' rel='noopener'>{safe(run['domain'])}</a>
+          &middot; <a href='/runs/{run_id}/settings'>Audit settings</a> &middot; <a href='/runs/{run_id}/settings.pdf'>Setup PDF</a></p>
         </div>
         {banner}
         {cards}
@@ -2001,6 +2271,13 @@ def page_detail(page_id: int):
             raise HTTPException(status_code=404, detail="Page not found")
         checks = rows_to_dicts(conn.execute("SELECT * FROM checks WHERE page_id = ? ORDER BY id", (page_id,)).fetchall())
         tasks = rows_to_dicts(conn.execute("SELECT * FROM tasks WHERE page_id = ? ORDER BY id", (page_id,)).fetchall())
+        try:
+            link_evidence = rows_to_dicts(conn.execute(
+                "SELECT * FROM internal_link_evidence WHERE page_id = ? ORDER BY direction, score DESC",
+                (page_id,),
+            ).fetchall())
+        except Exception:
+            link_evidence = []  # older databases (table created on next startup)
     checks_by_section: dict[str, list[dict[str, Any]]] = {
         "Each Page Health": [],
         "Keyword Check": [],
@@ -2042,6 +2319,53 @@ def page_detail(page_id: int):
 
     sections = "".join(render_section(name, section_checks) for name, section_checks in checks_by_section.items())
 
+    # --- Internal Link Evidence (content links only; boilerplate excluded) -----
+    def _page_link(url: Any, linked_page_id: Any, current: bool = False) -> str:
+        u = str(url or "")
+        label = escape((urlparse(u).path or "/")[:60] or "/") if u else "—"
+        if current:
+            return f"<strong>{label}</strong> <span class='muted small'>(this page)</span>"
+        inner = f"<a href='/pages/{int(linked_page_id)}'>{label}</a>" if linked_page_id else label
+        ext = f" <a href='{escape(u)}' target='_blank' rel='noopener' title='Open live URL'>↗</a>" if u else ""
+        return inner + ext
+
+    ev_rows = ""
+    for ev in link_evidence:
+        is_in = str(ev.get("direction")) == "Incoming"
+        ev_rows += (
+            f"<tr class='frow' data-f='{filter_tag(ev.get('status'))} {('incoming' if is_in else 'outgoing')}'>"
+            f"<td>{safe(ev.get('direction'))}</td>"
+            f"<td>{_page_link(ev.get('source_url'), ev.get('source_page_id'), current=not is_in)}</td>"
+            f"<td>{_page_link(ev.get('target_url'), ev.get('target_page_id'), current=is_in)}</td>"
+            f"<td>{safe(ev.get('anchor_text') or '(empty)')}</td>"
+            f"<td class='small muted'>{safe((ev.get('anchor_context') or '')[:160])}</td>"
+            f"<td>{safe(ev.get('match_type'))}</td>"
+            f"<td>{safe(ev.get('score'))}</td>"
+            f"<td><span class='pill {status_class(ev.get('status'))}'>{safe(ev.get('status'))}</span></td>"
+            f"<td>{safe(ev.get('recommendation'))}</td></tr>"
+        )
+    in_count = sum(1 for ev in link_evidence if str(ev.get("direction")) == "Incoming")
+    out_count = len(link_evidence) - in_count
+    ev_kw = next((str(ev.get("keyword")) for ev in link_evidence if ev.get("keyword")), "")
+    if link_evidence:
+        ev_note = f"Checked against the current keyword “{escape(ev_kw)}”. " if ev_kw else ""
+        evidence_section = f"""
+        <div id='internal-links' class='section'>
+          <div class='section-header'><h3>Internal Link Evidence</h3>
+            <span class='pill'>{in_count} incoming · {out_count} outgoing · content links only</span></div>
+          <p class='muted small'>{ev_note}Header, footer, navigation, menu and cookie-banner links are excluded. Click a source/target to open its page report; ↗ opens the live URL.</p>
+          {filter_bar('linkev', [("all", "All"), ("incoming", "Incoming"), ("outgoing", "Outgoing"), ("healthy", "Healthy"), ("needswork", "Needs Work")])}
+          <table id='linkev'><tr><th>Direction</th><th>Source Page</th><th>Target Page</th><th>Anchor Text</th><th>Context</th><th>Match Type</th><th>Score</th><th>Status</th><th>Recommendation</th></tr>{ev_rows}</table>
+        </div>
+        """
+    else:
+        evidence_section = """
+        <div id='internal-links' class='section'>
+          <div class='section-header'><h3>Internal Link Evidence</h3></div>
+          <p class='muted'>No per-link evidence stored for this page (audits from older runs don't have it — run a new audit), or this page has no content-body internal links.</p>
+        </div>
+        """
+
     tasks = sorted(tasks, key=lambda t: priority_rank(t.get("priority")))
     task_rows = "".join(
         f"<tr class='frow' data-f='{priority_rank_tag(task.get('priority'))} {'done' if str(task.get('done')).strip().lower() in ('yes','done','true') else 'open'}'><td>{safe(task['priority'])}</td><td>{check_label(task['check_type'])}</td><td>{safe(task['what_found'])}</td><td>{safe(task['recommendation'])}</td><td>{safe(task['done'])}</td></tr>"
@@ -2060,6 +2384,7 @@ def page_detail(page_id: int):
           <div class='card'><strong>Words</strong><span class='kpi'>{safe(page.get('word_count') or 0)}</span></div>
         </div>
         {sections}
+        {evidence_section}
         <div class='section'>
           <div class='section-header'><h3>Task List</h3><span class='pill'>Problems first &middot; human fixes, then recheck</span></div>
           {filter_bar('ptasks', TASK_FILTERS)}

@@ -148,6 +148,117 @@ def _strip_tags(html: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+# --- boilerplate detection (header/footer/nav/menu/cookie regions) ----------
+_BP_TAGS = ("header", "nav", "footer", "aside")
+_BP_ATTR_RE = re.compile(
+    r"(?:class|id)\s*=\s*[\"']([^\"']*)[\"']", re.I
+)
+_BP_TOKEN_RE = re.compile(
+    r"(?:^|[\s_-])(nav|navbar|menu|megamenu|mega-menu|main-menu|mobile-menu|header|footer|"
+    r"site-header|site-footer|cookie|cookies|breadcrumb|breadcrumbs|sidebar|offcanvas|topbar|widget)(?:$|[\s_-])",
+    re.I,
+)
+_BP_ROLE_RE = re.compile(r"role\s*=\s*[\"'](navigation|banner|contentinfo|menu|menubar)[\"']", re.I)
+_CONTENT_TOKEN_RE = re.compile(
+    r"(?:^|[\s_-])(content|entry-content|page-content|product-content|post-content|main-content|article-body)(?:$|[\s_-])",
+    re.I,
+)
+
+
+def _find_matching_close(html: str, tag: str, search_from: int) -> int:
+    """Position after the close tag matching an already-opened <tag>, counting nesting."""
+    depth = 1
+    pattern = re.compile(rf"<(/?){re.escape(tag)}\b[^>]*>", re.I)
+    for m in pattern.finditer(html, search_from):
+        depth += -1 if m.group(1) else 1
+        if depth == 0:
+            return m.end()
+    return len(html)
+
+
+def _block_spans(html: str, open_re: re.Pattern) -> list[tuple[int, int]]:
+    """Spans of elements whose opening tag matches open_re (close found by tag nesting)."""
+    spans: list[tuple[int, int]] = []
+    for m in open_re.finditer(html):
+        tag = m.group(1).lower()
+        end = _find_matching_close(html, tag, m.end())
+        spans.append((m.start(), end))
+        if len(spans) >= 80:
+            break
+    return spans
+
+
+def boilerplate_spans(html: str) -> list[tuple[int, int]]:
+    """Regions to EXCLUDE from internal-link analysis: header/footer/nav/aside tags,
+    role=navigation/banner/contentinfo, and common menu/cookie/breadcrumb containers."""
+    spans = _block_spans(html, re.compile(r"<(header|nav|footer|aside)\b[^>]*>", re.I))
+    open_any = re.compile(r"<(div|ul|ol|section)\b[^>]*>", re.I)
+    for m in open_any.finditer(html):
+        tag_html = m.group(0)
+        attr_hit = any(_BP_TOKEN_RE.search(v) for v in _BP_ATTR_RE.findall(tag_html))
+        if attr_hit or _BP_ROLE_RE.search(tag_html):
+            end = _find_matching_close(html, m.group(1).lower(), m.end())
+            spans.append((m.start(), end))
+            if len(spans) >= 160:
+                break
+    return spans
+
+
+def content_spans(html: str) -> list[tuple[int, int]]:
+    """Preferred content regions: <main>, <article>, or content-classed containers."""
+    spans = _block_spans(html, re.compile(r"<(main|article)\b[^>]*>", re.I))
+    open_any = re.compile(r"<(div|section)\b[^>]*>", re.I)
+    for m in open_any.finditer(html):
+        if any(_CONTENT_TOKEN_RE.search(v) for v in _BP_ATTR_RE.findall(m.group(0))):
+            end = _find_matching_close(html, m.group(1).lower(), m.end())
+            spans.append((m.start(), end))
+            if len(spans) >= 40:
+                break
+    return spans
+
+
+def _in_spans(pos: int, spans: list[tuple[int, int]]) -> bool:
+    return any(s <= pos < e for s, e in spans)
+
+
+def _anchor_context(html: str, start: int, end: int, radius: int = 240) -> str:
+    """Visible text immediately around a link (for 'nearby context' evidence)."""
+    before_raw = html[max(0, start - radius):start]
+    # the window may begin mid-tag: drop the dangling fragment before the first '>'
+    gt, lt = before_raw.find(">"), before_raw.find("<")
+    if gt != -1 and (lt == -1 or gt < lt):
+        before_raw = before_raw[gt + 1:]
+    before = _strip_tags(before_raw)
+    after = _strip_tags(html[end:end + radius])
+    ctx = (before[-90:].strip() + " … " + after[:90].strip()).strip(" …")
+    return ctx[:220]
+
+
+def mark_sitewide_links(pages: list[dict[str, Any]], threshold: float = 0.6) -> None:
+    """Demote links that repeat on most pages (template/footer menus built without
+    semantic tags): a same target+anchor combo on >= threshold of pages is boilerplate."""
+    total = len(pages)
+    if total < 5:
+        return
+    seen_on: dict[tuple[str, str], int] = {}
+    for pg in pages:
+        keys = {
+            (str(l.get("target_url") or "").split("#")[0].rstrip("/").lower(), str(l.get("anchor_text") or "").strip().lower())
+            for l in (pg.get("internal_links") or [])
+            if l.get("is_internal", True) and l.get("in_content", True)
+        }
+        for k in keys:
+            seen_on[k] = seen_on.get(k, 0) + 1
+    sitewide = {k for k, n in seen_on.items() if n / total >= threshold}
+    if not sitewide:
+        return
+    for pg in pages:
+        for l in (pg.get("internal_links") or []):
+            key = (str(l.get("target_url") or "").split("#")[0].rstrip("/").lower(), str(l.get("anchor_text") or "").strip().lower())
+            if l.get("in_content", True) and key in sitewide:
+                l["in_content"] = False
+
+
 def extract_page(url: str, status: int, headers: dict[str, str], body: str) -> dict[str, Any]:
     hl = {k.lower(): v for k, v in (headers or {}).items()}
     if status >= 500:
@@ -172,8 +283,24 @@ def extract_page(url: str, status: int, headers: dict[str, str], body: str) -> d
     h1_values = [_strip_tags(h) for h in re.findall(r"<h1[^>]*>([\s\S]*?)</h1>", body or "", re.I)]
     h1_values = [h for h in h1_values if h]
 
-    # internal links
+    # internal links — flag whether each link sits in real content (vs header/footer/
+    # nav/menu/cookie boilerplate) and capture the nearby text for evidence.
     host = urlparse(url).hostname or ""
+    bp_spans = boilerplate_spans(body or "")
+    ct_spans = content_spans(body or "")
+    # Position-preserving copy with boilerplate blanked, so anchor context windows
+    # never pick up header/footer/menu text.
+    if bp_spans:
+        pieces, prev = [], 0
+        for s, e in sorted(bp_spans):
+            s, e = max(s, prev), max(e, prev)
+            pieces.append((body or "")[prev:s])
+            pieces.append(" " * (e - s))
+            prev = e
+        pieces.append((body or "")[prev:])
+        ctx_body = "".join(pieces)
+    else:
+        ctx_body = body or ""
     links: list[dict[str, Any]] = []
     for m in re.finditer(r'<a\b[^>]*\shref\s*=\s*("|\')([^"\'#]+)\1[^>]*>([\s\S]*?)</a>', body or "", re.I):
         try:
@@ -185,7 +312,15 @@ def extract_page(url: str, status: int, headers: dict[str, str], body: str) -> d
             internal = (urlparse(absu).hostname or "") == host
         except Exception:
             internal = True
-        links.append({"target_url": absu, "anchor_text": anchor, "is_internal": internal})
+        in_boiler = _in_spans(m.start(), bp_spans)
+        in_content = (not in_boiler) and (_in_spans(m.start(), ct_spans) if ct_spans else True)
+        links.append({
+            "target_url": absu,
+            "anchor_text": anchor,
+            "is_internal": internal,
+            "in_content": in_content,
+            "anchor_context": _anchor_context(ctx_body, m.start(), m.end()) if in_content else None,
+        })
         if len(links) >= 500:
             break
 
@@ -370,6 +505,9 @@ async def crawl_site(
             pages.append(extract_page(u, resp.status_code, dict(resp.headers), resp.text))
 
         await asyncio.gather(*(fetch_one(u) for u in urls))
+
+    # Demote template links that repeat across most pages (non-semantic menus/footers).
+    mark_sitewide_links(pages)
 
     # Optional: sampled PageSpeed (Core Web Vitals) on a few representative pages.
     psi_site = await sample_pagespeed(pages, pagespeed_api_key, sample=pagespeed_sample)

@@ -133,6 +133,29 @@ CREATE TABLE IF NOT EXISTS internal_links (
     target_url TEXT,
     anchor_text TEXT,
     is_internal INTEGER DEFAULT 1,
+    anchor_context TEXT,
+    in_content INTEGER DEFAULT 1,
+    FOREIGN KEY(page_id) REFERENCES pages(id)
+);
+
+CREATE TABLE IF NOT EXISTS internal_link_evidence (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id INTEGER NOT NULL,
+    page_id INTEGER NOT NULL,
+    direction TEXT,
+    source_page_id INTEGER,
+    target_page_id INTEGER,
+    source_url TEXT,
+    target_url TEXT,
+    anchor_text TEXT,
+    anchor_context TEXT,
+    keyword TEXT,
+    match_type TEXT,
+    score REAL,
+    status TEXT,
+    recommendation TEXT,
+    boilerplate_excluded INTEGER DEFAULT 0,
+    FOREIGN KEY(run_id) REFERENCES runs(id),
     FOREIGN KEY(page_id) REFERENCES pages(id)
 );
 
@@ -289,6 +312,14 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
                     "target_language TEXT", "description TEXT", "concept TEXT", "website_type TEXT"):
             name, _, ctype = col.partition(" ")
             ensure_column(conn, "projects", name, ctype)
+        # audit settings snapshot (what the user submitted when starting the run)
+        for col in ("settings_json TEXT", "keyword_file_name TEXT", "keyword_rows_count INTEGER",
+                    "created_by_user_id INTEGER"):
+            name, _, ctype = col.partition(" ")
+            ensure_column(conn, "runs", name, ctype)
+        # content-link metadata on existing databases
+        ensure_column(conn, "internal_links", "anchor_context", "TEXT")
+        ensure_column(conn, "internal_links", "in_content", "INTEGER")
 
 
 def ensure_column(conn: DBConn, table: str, column: str, column_type: str) -> None:
