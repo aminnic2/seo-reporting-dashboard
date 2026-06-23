@@ -7,3 +7,7 @@ psycopg[binary]==3.2.3
 itsdangerous==2.2.0
 openpyxl==3.1.5
 beautifulsoup4==4.12.3
+# Phase 2 — Google Search Console (service-account, read-only). Imported lazily so a
+# missing lib/creds degrades gracefully to "connector not configured" instead of crashing.
+google-api-python-client==2.149.0
+google-auth==2.35.0

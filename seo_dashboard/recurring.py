@@ -271,6 +271,73 @@ def _compute_rechecks(
 
 
 # --------------------------------------------------------------------------- #
+# Search Console Query Check (Phase 2) — fetch at run time, store idempotently
+# --------------------------------------------------------------------------- #
+GSC_STORE_CAP = 300  # max query×page rows stored per recurring run (opportunities first)
+
+
+def _run_gsc_check(conn, recurring_run_id: int, gsc_property: str | None) -> dict[str, Any]:
+    """Fetch Search Console query data and store it for this recurring run, creating
+    recurring tasks ONLY for real opportunities. Idempotent per recurring_run_id
+    (delete + reinsert) and fully failure-tolerant: any problem stores nothing and
+    leaves the recurring run intact (the report then shows a clear banner)."""
+    # Idempotent: clear any prior GSC rows/tasks for this run before (re)storing.
+    try:
+        conn.execute("DELETE FROM gsc_query_checks WHERE recurring_run_id = ?", (recurring_run_id,))
+        conn.execute(
+            "DELETE FROM recurring_tasks WHERE recurring_run_id = ? AND category = ?",
+            (recurring_run_id, "Search Console"),
+        )
+    except Exception:
+        pass
+
+    try:
+        result = search_console_service.fetch_query_report(gsc_property)
+    except Exception as e:  # adapter already guards; this is belt-and-suspenders
+        return {"configured": False, "message": f"Search Console unavailable: {e}", "stored": 0, "tasks": 0}
+
+    rows = result.get("rows") or []
+    if not rows:
+        return {"configured": result.get("configured", False), "message": result.get("message"), "stored": 0, "tasks": 0}
+
+    # Opportunities first, then highest-impression queries; cap the stored set.
+    rows_sorted = sorted(rows, key=lambda r: (0 if r.get("opportunity_type") else 1, -(int(r.get("impressions") or 0))))
+    stored = tasks = 0
+    for r in rows_sorted[:GSC_STORE_CAP]:
+        conn.execute(
+            """
+            INSERT INTO gsc_query_checks (
+                recurring_run_id, page_url, query, clicks, impressions, ctr, avg_position,
+                opportunity_type, what_found, recommendation
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                recurring_run_id, r.get("page_url"), r.get("query"), int(r.get("clicks") or 0),
+                int(r.get("impressions") or 0), float(r.get("ctr") or 0.0), float(r.get("avg_position") or 0.0),
+                (r.get("opportunity_type") or None), r.get("what_found"), r.get("recommendation"),
+            ),
+        )
+        stored += 1
+        otype = r.get("opportunity_type") or ""
+        if otype:
+            priority = "High" if int(r.get("impressions") or 0) >= search_console_service.HIGH_IMPRESSIONS else "Medium"
+            conn.execute(
+                """
+                INSERT INTO recurring_tasks (
+                    recurring_run_id, task, category, page_url, priority, what_found,
+                    recommendation, status, recheck_needed
+                ) VALUES (?, ?, 'Search Console', ?, ?, ?, ?, 'Open', 'No')
+                """,
+                (
+                    recurring_run_id, f"{otype}: {r.get('query')}", r.get("page_url"), priority,
+                    r.get("what_found"), r.get("recommendation"),
+                ),
+            )
+            tasks += 1
+    return {"configured": True, "message": result.get("message"), "stored": stored, "tasks": tasks}
+
+
+# --------------------------------------------------------------------------- #
 # Routes — form
 # --------------------------------------------------------------------------- #
 @router.get("/projects/{project_id}/recurring/new", response_class=HTMLResponse)
@@ -419,6 +486,10 @@ def recurring_create(
             ),
         )
         _compute_rechecks(conn, recurring_run_id, baseline, compare)
+        try:
+            _run_gsc_check(conn, recurring_run_id, gsc_property or None)
+        except Exception:
+            pass  # Search Console must never break recurring-run creation
         conn.commit()
     return RedirectResponse(f"/recurring-runs/{recurring_run_id}", status_code=303)
 
@@ -507,6 +578,87 @@ def _connector_section(title: str, fetch_result: dict[str, Any], future_note: st
     """
 
 
+def _gsc_section(conn, rr: dict[str, Any]) -> str:
+    """Render the Search Console Query Check from the rows stored for this run. Never
+    fetches live (deterministic, no repeated API calls); shows an honest banner when
+    there is no stored data."""
+    A = _ui()
+    safe, filter_bar = A.safe, A.filter_bar
+    rid = int(rr["id"])
+    rows = rows_to_dicts(conn.execute(
+        "SELECT * FROM gsc_query_checks WHERE recurring_run_id = ? ORDER BY impressions DESC, id",
+        (rid,),
+    ).fetchall())
+
+    if not rows:
+        prop = str(rr.get("gsc_property") or "").strip()
+        if not prop:
+            msg = ("No Search Console property was set on this recurring run. Add one on the recurring "
+                   "form and run again to pull query data.")
+        elif search_console_service.is_configured():
+            msg = ("Connected, but no Search Console data was stored for this run. The property may have no "
+                   "data for the last 28 days, the service account may lack access to it, or the API was "
+                   "unavailable when the run executed — re-run the recurring check to retry.")
+        else:
+            msg = search_console_service.status_message()
+        return f"""
+        <div class='section'>
+          <div class='section-header'><h3>Search Console Query Check</h3>
+            <span class='pill NotAvailable'>Connector not configured / no data</span></div>
+          <p class='muted'>{safe(msg)}</p>
+          <p class='muted small'>When available, metrics are Clicks · Impressions · CTR · Average Position.
+            Search Console does not provide monthly search volume.</p>
+        </div>
+        """
+
+    def opp_tag(o: str) -> str:
+        return {"Low CTR": "lowctr", "Striking distance": "striking", "Cannibalization": "cannibalization"}.get(o or "", "noopp")
+
+    def opp_pill(o: str) -> str:
+        return {"Cannibalization": "Critical", "Striking distance": "NeedsWork", "Low CTR": "NeedsWork"}.get(o or "", "Healthy")
+
+    low = sum(1 for r in rows if r.get("opportunity_type") == "Low CTR")
+    sd = sum(1 for r in rows if r.get("opportunity_type") == "Striking distance")
+    can = sum(1 for r in rows if r.get("opportunity_type") == "Cannibalization")
+
+    trows = ""
+    for r in rows:
+        o = str(r.get("opportunity_type") or "")
+        ctr = float(r.get("ctr") or 0.0)
+        pos = float(r.get("avg_position") or 0.0)
+        page = str(r.get("page_url") or "")
+        page_cell = (
+            f"<a href='{escape(page)}' target='_blank' rel='noopener' title='{escape(page)}'>{safe((urlparse(page).path or '/')[:60])}</a>"
+            if page else "—"
+        )
+        trows += (
+            f"<tr class='frow' data-f='{opp_tag(o)}'>"
+            f"<td>{page_cell}</td>"
+            f"<td>{safe(r.get('query'))}</td>"
+            f"<td>{safe(int(r.get('clicks') or 0))}</td>"
+            f"<td>{safe(int(r.get('impressions') or 0))}</td>"
+            f"<td>{ctr * 100:.1f}%</td>"
+            f"<td>{pos:.1f}</td>"
+            f"<td><span class='pill {opp_pill(o)}'>{safe(o or '—')}</span></td>"
+            f"<td>{safe(r.get('what_found'))}</td>"
+            f"<td>{safe(r.get('recommendation'))}</td></tr>"
+        )
+
+    filters = [("all", "All"), ("lowctr", "Low CTR"), ("striking", "Striking distance"),
+               ("cannibalization", "Cannibalization"), ("noopp", "Other queries")]
+    return f"""
+    <div class='section'>
+      <div class='section-header'><h3>Search Console Query Check</h3>
+        <span class='pill'>{len(rows)} queries · {low} low-CTR · {sd} striking · {can} cannibalization</span></div>
+      <p class='muted small'>Queries by page over the last 28 days. Metrics are Clicks · Impressions · CTR ·
+        Average Position — Search Console does not provide monthly search volume.</p>
+      {filter_bar('gsc', filters)}
+      <table id='gsc'><tr><th>Page URL</th><th>Query</th><th>Clicks</th><th>Impressions</th><th>CTR</th>
+        <th>Average Position</th><th>Opportunity Type</th><th>What We Found</th><th>Recommendation</th></tr>{trows}</table>
+    </div>
+    """
+
+
 @router.get("/recurring-runs/{rid}", response_class=HTMLResponse)
 def recurring_report(rid: int):
     A = _ui()
@@ -516,6 +668,7 @@ def recurring_report(rid: int):
     with connect(DB_PATH) as conn:
         rr = _load_recurring(conn, rid)
         baseline_block = _baseline_loaded_block(conn, rr)
+        gsc_section = _gsc_section(conn, rr)
     s = rr["summary"]
 
     def card(label: str, value: Any, cls: str = "") -> str:
@@ -581,13 +734,8 @@ def recurring_report(rid: int):
             "<p class='muted'>No open issues were recorded in the baseline audit — nothing to recheck.</p></div>"
         )
 
-    # 5/6/7/8. External connectors (graceful not-configured in Phase 1)
-    gsc_section = _connector_section(
-        "Search Console Insights",
-        search_console_service.fetch_query_report(rr.get("gsc_property")),
-        "When connected: queries by page, low-CTR opportunities, striking-distance and cannibalization — "
-        "labeled as Clicks / Impressions / CTR / Average Position (never invented search volume).",
-    )
+    # 5/6/7/8. External connectors. Search Console (Phase 2) is rendered from stored rows
+    # (built above inside the DB block); GA4 + Trends remain graceful stubs.
     trends_section = _connector_section(
         "Google Trends Insights",
         trends_service.fetch_trends_report(niche=rr.get("website_niche")),

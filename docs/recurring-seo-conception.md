@@ -1,0 +1,84 @@
+# Off-Page / Recurring SEO — Conception (Part 2)
+
+Transcribed from the director's conception diagram so it can be re-read any time without
+the image. This is the source-of-truth flow for the Recurring SEO module.
+
+## Flow
+
+```
+Input  ─────────────►  Schedule / Manual Recurring Run  ◄────────── (loop back if not Done)
+                                  │
+                                  ▼
+                        Load Previous Reports
+                          1. Website Health
+                          2. Page Health
+                          3. Keyword Tasks
+                          4. Readability Tasks
+                                  │
+                                  ▼
+                        Recheck Existing Issues ───────────►  Report: Issue Recheck
+                          1. Re-run open issues
+                          2. Check if fixed
+                          3. Mark Fixed / Still Open
+                          4. Suggest next correction
+                                  │
+                                  ▼
+                        Search Console Query Check ────────►  Report: Search Console Queries
+                          1. Queries by page
+                          2. Search volume        ← NOT IMPLEMENTED (see note)
+                          3. Low CTR opportunities
+                          4. Keyword cannibalization
+                                  │
+                                  ▼
+                        Google Trends Check ───────────────►  Report: Keyword Trends
+                          1. Niche keyword trends
+                          2. Rising keywords
+                          3. Seasonal topics
+                          4. Declining opportunities
+                                  │
+                                  ▼
+                        GA4 Behavior Check ────────────────►  Report: GA4 Page Behavior
+                          1. Bounce rate
+                          2. Engagement rate
+                          3. Weak pages
+                                  │
+                                  ▼
+                        Blog Opportunity Check ────────────►  Report: Blog Opportunities
+                          1. Blog suggestions
+                          2. Internal links
+                          3. Anchor text
+                          4. External links
+                          5. RSS feed?
+                                  │
+                                  ▼
+                        Recurring Task List
+                                  │
+                                  ▼
+                               Done?  ──YES──►  Final Recurring SEO Report
+                                  │
+                                  └──NO──► (run again later)
+```
+
+### Input fields
+1. Website  2. Website Niche  3. Description  4. Competitor Suggestions
+5. Keyword Suggestions  6. Search Console Property  7. GA4 Property  8. Previous SEO Setup Report
+
+## Important deviation from the diagram — NO fake "Search volume"
+The diagram lists "Search volume" under *Search Console Query Check*. **We deliberately do
+NOT implement that.** Google Search Console does not provide monthly search volume. The
+Search Console section reports ONLY the metrics GSC actually returns:
+**Clicks · Impressions · CTR · Average Position**, plus derived opportunities (Low CTR,
+Striking distance, Cannibalization). External search-demand (if ever added) would come from
+a separate, clearly-labeled source — never invented.
+
+## Build status (keep in sync)
+- **Phase 0** ✅ Internal Link Evidence = incoming-only.
+- **Phase 1** ✅ Skeleton: form, manual run, Load Previous Reports, Issue Recheck (compare
+  baseline vs newest on-page run — decision A1), Recurring Task List, Final Report; GSC/GA4/
+  Trends rendered as graceful "not configured".
+- **Phase 2** ✅ Search Console Query Check — real GSC via service account (env-var creds),
+  stored in `gsc_query_checks`, tasks for real opportunities only.
+- **Phase 3** ⏳ GA4 Behavior Check (still stub).
+- **Phase 4** ⏳ Google Trends Check (still stub).
+- **Phase 5** ⏳ Blog Opportunity Check.
+- **Phase 6** ⏳ Scheduling + live re-crawl recheck.
