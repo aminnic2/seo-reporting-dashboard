@@ -1,0 +1,729 @@
+"""Off-Page / Recurring SEO module (Phase 1).
+
+A separate FastAPI router, mounted by app.py, that does NOT touch the existing On-Page
+audit flow. It:
+
+  * shows a recurring-check form per project (prefilled from the project + latest run),
+  * runs a *manual* recurring check synchronously (pure DB work — no crawl),
+  * loads the previous on-page report/tasks for the selected baseline run,
+  * rechecks every open baseline issue by comparing it to the project's newest on-page
+    run (Fixed / Improved / Still Open / Declined / Not Rechecked) — decision A1,
+  * builds a Recurring Task List and a Final Recurring SEO Report,
+  * renders Search Console / GA4 / Trends / Blog sections as graceful "not configured"
+    states (real connectors land in later phases, behind the same interface).
+
+Shared presentation helpers (html_page, safe, pills, filter bars) are imported from
+``app`` lazily at request time, which keeps this module fully decoupled and avoids any
+import cycle. Low-level DB helpers come straight from ``db``.
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+from html import escape
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from fastapi import APIRouter, Form, HTTPException, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
+
+from .db import DEFAULT_DB_PATH, connect, insert_returning_id, row_to_dict, rows_to_dicts
+from .integrations import ga4_service, search_console_service, trends_service
+
+DB_PATH = Path(os.environ.get("SEO_DASHBOARD_DB", str(DEFAULT_DB_PATH)))
+router = APIRouter(tags=["recurring"])
+
+
+# --------------------------------------------------------------------------- #
+# Shared helpers from app.py (lazy import → no circular import at module load)
+# --------------------------------------------------------------------------- #
+def _ui():
+    from . import app
+
+    return app
+
+
+# --------------------------------------------------------------------------- #
+# Pure helpers (no UI / no app import)
+# --------------------------------------------------------------------------- #
+# Higher = healthier. Unknown / Not Available = 0 so it never looks "better" than
+# a real status during comparison.
+_HEALTH_SCORE = {
+    "Healthy": 3,
+    "Needs Work": 2, "Keyword Gap": 2, "Not Indexable": 2, "Redirect": 2,
+    "Critical": 1, "Broken": 1,
+}
+
+
+def _hscore(status: Any) -> int:
+    return _HEALTH_SCORE.get(str(status or "").strip(), 0)
+
+
+def _norm_url(u: Any) -> str:
+    s = str(u or "").strip()
+    if not s:
+        return ""
+    p = urlparse(s if "//" in s else "//" + s)
+    path = (p.path or "/").rstrip("/") or "/"
+    return f"{p.netloc.lower()}{path}"
+
+
+def _is_open(done: Any) -> bool:
+    return str(done or "").strip().lower() not in ("yes", "done", "true")
+
+
+def _result_pill(result: str) -> str:
+    return {
+        "Fixed": "Healthy",
+        "Improved": "NeedsWork",
+        "Still Open": "NeedsWork",
+        "Declined": "Critical",
+        "Not Rechecked": "NotAvailable",
+    }.get(result, "NotAvailable")
+
+
+def _result_tag(result: str) -> str:
+    return result.lower().replace(" ", "")
+
+
+def _split_list(value: str) -> list[str]:
+    return [part.strip() for part in str(value or "").replace("\n", ",").split(",") if part.strip()]
+
+
+# --------------------------------------------------------------------------- #
+# Data loading + recheck computation (decision A1)
+# --------------------------------------------------------------------------- #
+def _latest_run_id(conn, project_id: int) -> int | None:
+    row = conn.execute(
+        "SELECT id FROM runs WHERE project_id = ? ORDER BY id DESC LIMIT 1", (project_id,)
+    ).fetchone()
+    return int(row_to_dict(row)["id"]) if row else None
+
+
+def _project_runs(conn, project_id: int) -> list[dict[str, Any]]:
+    return rows_to_dicts(conn.execute(
+        """
+        SELECT r.id, r.created_at, r.status,
+               s.total_pages, s.open_tasks, s.healthy_count, s.needs_work_count, s.critical_count
+        FROM runs r LEFT JOIN run_summary s ON s.run_id = r.id
+        WHERE r.project_id = ? ORDER BY r.id DESC
+        """,
+        (project_id,),
+    ).fetchall())
+
+
+def _latest_run_settings(conn, project_id: int) -> dict[str, Any]:
+    row = row_to_dict(conn.execute(
+        "SELECT settings_json FROM runs WHERE project_id = ? ORDER BY id DESC LIMIT 1", (project_id,)
+    ).fetchone())
+    if not row:
+        return {}
+    try:
+        return json.loads(row.get("settings_json") or "{}")
+    except Exception:
+        return {}
+
+
+def _baseline_tasks(conn, baseline_run_id: int) -> list[dict[str, Any]]:
+    """Open issues recorded at the baseline run (tasks are only created for problems)."""
+    tasks = rows_to_dicts(conn.execute(
+        """
+        SELECT t.id, t.page_id, t.check_type, t.priority, t.issue, t.what_found,
+               t.recommendation, t.done, p.url
+        FROM tasks t LEFT JOIN pages p ON p.id = t.page_id
+        WHERE t.run_id = ? ORDER BY t.id
+        """,
+        (baseline_run_id,),
+    ).fetchall())
+    return [t for t in tasks if _is_open(t.get("done"))]
+
+
+def _compare_index(conn, compare_run_id: int) -> dict[tuple[str, str], dict[str, Any]]:
+    """(normalized url, check_type) -> latest-run check, for fast recheck lookups."""
+    rows = rows_to_dicts(conn.execute(
+        """
+        SELECT c.check_type, c.status, c.score_numeric, c.score_label, c.detail, c.recommendation, p.url
+        FROM checks c JOIN pages p ON p.id = c.page_id
+        WHERE c.run_id = ?
+        """,
+        (compare_run_id,),
+    ).fetchall())
+    index: dict[tuple[str, str], dict[str, Any]] = {}
+    for r in rows:
+        index[(_norm_url(r.get("url")), str(r.get("check_type") or ""))] = r
+    return index
+
+
+def _compute_rechecks(
+    conn, recurring_run_id: int, baseline_run_id: int, compare_run_id: int | None
+) -> dict[str, Any]:
+    """Recheck every open baseline issue against the newest on-page run; persist rows
+    + derived recurring tasks; return summary counts. No crawling (decision A1)."""
+    baseline_tasks = _baseline_tasks(conn, baseline_run_id)
+    rechecked = bool(compare_run_id) and compare_run_id != baseline_run_id
+    index = _compare_index(conn, compare_run_id) if rechecked else {}
+
+    counts = {"Fixed": 0, "Improved": 0, "Still Open": 0, "Declined": 0, "Not Rechecked": 0}
+
+    for t in baseline_tasks:
+        prev_status = str(t.get("issue") or "Needs Work")
+        check_type = str(t.get("check_type") or "")
+        url = t.get("url")
+        cur = index.get((_norm_url(url), check_type)) if rechecked else None
+
+        if not rechecked:
+            result = "Not Rechecked"
+            current_status = prev_status
+            what_found = t.get("what_found") or "Not rechecked — no newer on-page audit to compare against."
+            recommendation = t.get("recommendation")
+            next_action = "Run a new On-Page audit, then re-run this recurring check to compare."
+        elif cur is None:
+            result = "Not Rechecked"
+            current_status = "Not Found"
+            what_found = "This page/check was not present in the latest on-page audit (page may be new, renamed or removed)."
+            recommendation = t.get("recommendation")
+            next_action = "Re-crawl the site to confirm this page still exists, then recheck."
+        else:
+            current_status = str(cur.get("status") or "")
+            prev_h, cur_h = _hscore(prev_status), _hscore(current_status)
+            if cur_h == 0:
+                result = "Not Rechecked"
+            elif cur_h >= 3 and prev_h < 3:
+                result = "Fixed"
+            elif cur_h > prev_h:
+                result = "Improved"
+            elif cur_h < prev_h:
+                result = "Declined"
+            else:
+                result = "Still Open"
+            what_found = cur.get("detail") or t.get("what_found")
+            recommendation = cur.get("recommendation") or t.get("recommendation")
+            next_action = {
+                "Fixed": "Confirmed fixed — no further action needed.",
+                "Improved": f"Improved but not fully healthy — continue: {recommendation or ''}".strip(),
+                "Declined": f"Regressed since the baseline — prioritize: {recommendation or ''}".strip(),
+                "Still Open": recommendation or "Apply the recommended fix, then recheck.",
+                "Not Rechecked": "Re-run an on-page audit to compare.",
+            }[result]
+
+        counts[result] = counts.get(result, 0) + 1
+
+        conn.execute(
+            """
+            INSERT INTO recurring_issue_rechecks (
+                recurring_run_id, page_id, page_url, check_type, issue, previous_status,
+                current_status, result, what_found, recommendation, priority, done, next_action
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                recurring_run_id, t.get("page_id"), url, check_type, prev_status, prev_status,
+                current_status, result, what_found, recommendation, t.get("priority"),
+                t.get("done") or "No", next_action,
+            ),
+        )
+
+        # Everything that isn't confirmed fixed becomes a recurring task.
+        if result != "Fixed":
+            conn.execute(
+                """
+                INSERT INTO recurring_tasks (
+                    recurring_run_id, task, category, page_url, priority, what_found,
+                    recommendation, status, recheck_needed
+                ) VALUES (?, ?, 'Issue Recheck', ?, ?, ?, ?, 'Open', ?)
+                """,
+                (
+                    recurring_run_id,
+                    f"{_ui().check_label(check_type)}: {result}",
+                    url, t.get("priority"), what_found, recommendation,
+                    "Yes" if result in ("Not Rechecked", "Improved") else "No",
+                ),
+            )
+
+    total = sum(counts.values())
+    still_need_work = counts["Still Open"] + counts["Declined"]
+    summary = (
+        f"Rechecked {total} previously-open issue(s) from the baseline audit against the "
+        f"latest on-page audit. {counts['Fixed']} fixed, {counts['Improved']} improved, "
+        f"{still_need_work} still need work, {counts['Not Rechecked']} could not be rechecked. "
+        "Search Console, GA4, Trends and Blog Opportunity insights are not connected yet "
+        "(coming in later phases)."
+        if rechecked else
+        f"Loaded {total} previously-open issue(s) from the baseline audit. No newer on-page "
+        "audit exists yet, so nothing could be rechecked — run a new On-Page audit and re-run "
+        "this recurring check to see Fixed / Still Open results."
+    )
+
+    conn.execute(
+        """
+        INSERT INTO recurring_report_summary (
+            recurring_run_id, total_issues, fixed_count, still_open_count, improved_count,
+            declined_count, not_rechecked_count, new_opportunities, executive_summary
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+        """,
+        (
+            recurring_run_id, total, counts["Fixed"], counts["Still Open"], counts["Improved"],
+            counts["Declined"], counts["Not Rechecked"], summary,
+        ),
+    )
+    return {"counts": counts, "total": total, "rechecked": rechecked, "summary": summary}
+
+
+# --------------------------------------------------------------------------- #
+# Routes — form
+# --------------------------------------------------------------------------- #
+@router.get("/projects/{project_id}/recurring/new", response_class=HTMLResponse)
+def recurring_new_form(project_id: int, error: str = ""):
+    A = _ui()
+    with connect(DB_PATH) as conn:
+        project = row_to_dict(conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone())
+        if not project:
+            raise HTTPException(status_code=404, detail="Project not found")
+        runs = _project_runs(conn, project_id)
+        settings = _latest_run_settings(conn, project_id)
+    return A.html_page(
+        f"Recurring SEO · {A.site_name(project['domain'])}",
+        _form_body(project, runs, settings, error),
+    )
+
+
+def _form_body(project: dict[str, Any], runs: list[dict[str, Any]], settings: dict[str, Any], error: str) -> str:
+    A = _ui()
+    safe, site_name = A.safe, A.site_name
+    pid = int(project["id"])
+    err = (
+        f"<div class='err' style='background:#fdecea;color:#b3261e;padding:10px;border-radius:6px'>{escape(error)}</div>"
+        if error else ""
+    )
+    competitors = escape(", ".join(settings.get("competitor_suggestions") or []))
+    kw_suggest = escape(", ".join(settings.get("keyword_suggestions") or []))
+    niche = escape(str(project.get("website_niche") or settings.get("website_niche") or ""))
+    description = escape(str(project.get("description") or settings.get("description") or ""))
+
+    if runs:
+        opts = "".join(
+            f"<option value='{int(r['id'])}'>Run {int(r['id'])} · {safe(r.get('created_at'))} · "
+            f"{r.get('total_pages') or 0} pages · {r.get('open_tasks') or 0} open tasks</option>"
+            for r in runs
+        )
+        baseline_field = (
+            "<label class='fld'><span>Previous SEO Setup Report (on-page audit to load &amp; recheck) *</span>"
+            f"<select name='baseline_run_id' required>{opts}</select></label>"
+            "<p class='muted small'>Loads Website Health, Page Health, Keyword tasks and Readability tasks "
+            "from this run, then rechecks its open issues against the newest on-page audit.</p>"
+        )
+        submit = "<button class='btn' type='submit' style='margin-top:10px'>Run recurring check now</button>"
+    else:
+        baseline_field = (
+            "<div class='section' style='background:#fef6e3'>No on-page audit exists for this website yet. "
+            f"<a href='/audits/new?project_id={pid}'>Run an On-Page audit first</a>, then start a recurring check.</div>"
+        )
+        submit = "<button class='btn' type='submit' disabled style='margin-top:10px;opacity:.5'>Run recurring check now</button>"
+
+    return f"""
+    <div class='page-head'><h1>Off-Page / Recurring SEO</h1>
+      <a class='btn secondary' href='/projects/{pid}'>Cancel</a></div>
+    <p class='muted'>Website: <strong>{safe(site_name(project['domain']))}</strong> · reuses this existing project.</p>
+    {err}
+    <form method='post' action='/projects/{pid}/recurring/new' class='section' style='max-width:760px'>
+      <div class='grid2'>
+        <label class='fld'><span>Website Niche</span><input name='website_niche' value='{niche}'></label>
+        <label class='fld'><span>Run type</span>
+          <select name='run_type'>
+            <option value='manual'>Manual run (now)</option>
+            <option value='scheduled'>Scheduled recurring (planned — not executed yet)</option>
+          </select></label>
+      </div>
+      <label class='fld'><span>Description</span><input name='description' value='{description}'></label>
+      <div class='grid2'>
+        <label class='fld'><span>Competitor suggestions (comma separated)</span><input name='competitor_suggestions' value='{competitors}'></label>
+        <label class='fld'><span>Keyword suggestions (comma separated)</span><input name='keyword_suggestions' value='{kw_suggest}'></label>
+      </div>
+      <div class='grid2'>
+        <label class='fld'><span>Search Console property (optional)</span><input name='gsc_property' placeholder='sc-domain:example.com'></label>
+        <label class='fld'><span>GA4 property (optional)</span><input name='ga4_property' placeholder='properties/123456789'></label>
+      </div>
+      <div class='grid2'>
+        <label class='fld'><span>Schedule frequency (planned)</span>
+          <select name='schedule_frequency'>
+            <option value='weekly'>Weekly</option>
+            <option value='monthly' selected>Monthly</option>
+            <option value='custom'>Custom (later)</option>
+          </select></label>
+        <label class='fld'><span>&nbsp;</span><span class='muted small'>Scheduling is stored only for now — runs are manual in this phase.</span></label>
+      </div>
+      {baseline_field}
+      <label class='fld'><span>Optional notes</span><textarea name='notes' rows='3'></textarea></label>
+      {submit}
+    </form>
+    """
+
+
+@router.post("/projects/{project_id}/recurring/new")
+def recurring_create(
+    project_id: int,
+    request: Request,
+    baseline_run_id: str = Form(""),
+    website_niche: str = Form(""),
+    description: str = Form(""),
+    competitor_suggestions: str = Form(""),
+    keyword_suggestions: str = Form(""),
+    gsc_property: str = Form(""),
+    ga4_property: str = Form(""),
+    run_type: str = Form("manual"),
+    schedule_frequency: str = Form("monthly"),
+    notes: str = Form(""),
+):
+    with connect(DB_PATH) as conn:
+        project = row_to_dict(conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone())
+        if not project:
+            raise HTTPException(status_code=404, detail="Project not found")
+        if not baseline_run_id.strip().isdigit():
+            return RedirectResponse(
+                f"/projects/{project_id}/recurring/new?error=Select+a+previous+on-page+audit+to+recheck.",
+                status_code=303,
+            )
+        baseline = int(baseline_run_id)
+        # Baseline must belong to this project.
+        owns = conn.execute(
+            "SELECT id FROM runs WHERE id = ? AND project_id = ?", (baseline, project_id)
+        ).fetchone()
+        if not owns:
+            raise HTTPException(status_code=400, detail="Selected audit does not belong to this website.")
+
+        compare = _latest_run_id(conn, project_id)
+        user = getattr(request.state, "user", None)
+        owner_id = int(user["id"]) if user else None
+        settings = {
+            "competitor_suggestions": _split_list(competitor_suggestions),
+            "keyword_suggestions": _split_list(keyword_suggestions),
+            "run_type": run_type,
+            "schedule_frequency": schedule_frequency,
+        }
+        recurring_run_id = insert_returning_id(
+            conn,
+            """
+            INSERT INTO recurring_runs (
+                project_id, baseline_run_id, compare_run_id, status, run_type, schedule_frequency,
+                website_niche, description, competitor_suggestions, keyword_suggestions,
+                gsc_property, ga4_property, notes, settings_json, created_by_user_id, completed_at
+            ) VALUES (?, ?, ?, 'complete', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                project_id, baseline, compare, run_type, schedule_frequency,
+                website_niche or None, description or None,
+                json.dumps(settings["competitor_suggestions"]), json.dumps(settings["keyword_suggestions"]),
+                gsc_property or None, ga4_property or None, notes or None,
+                json.dumps(settings), owner_id, time.strftime("%Y-%m-%d %H:%M:%S"),
+            ),
+        )
+        _compute_rechecks(conn, recurring_run_id, baseline, compare)
+        conn.commit()
+    return RedirectResponse(f"/recurring-runs/{recurring_run_id}", status_code=303)
+
+
+# --------------------------------------------------------------------------- #
+# Routes — final report
+# --------------------------------------------------------------------------- #
+def _load_recurring(conn, rid: int) -> dict[str, Any]:
+    rr = row_to_dict(conn.execute(
+        """
+        SELECT rr.*, p.domain, p.id AS pid
+        FROM recurring_runs rr JOIN projects p ON p.id = rr.project_id
+        WHERE rr.id = ?
+        """,
+        (rid,),
+    ).fetchone())
+    if not rr:
+        raise HTTPException(status_code=404, detail="Recurring run not found")
+    rr["summary"] = row_to_dict(conn.execute(
+        "SELECT * FROM recurring_report_summary WHERE recurring_run_id = ?", (rid,)
+    ).fetchone()) or {}
+    rr["rechecks"] = rows_to_dicts(conn.execute(
+        "SELECT * FROM recurring_issue_rechecks WHERE recurring_run_id = ? ORDER BY id", (rid,)
+    ).fetchall())
+    rr["tasks"] = rows_to_dicts(conn.execute(
+        "SELECT * FROM recurring_tasks WHERE recurring_run_id = ? ORDER BY id", (rid,)
+    ).fetchall())
+    return rr
+
+
+def _baseline_loaded_block(conn, rr: dict[str, Any]) -> str:
+    """Part 4 — what was loaded from the previous on-page audit."""
+    A = _ui()
+    safe, SECTION_MAP, check_label = A.safe, A.SECTION_MAP, A.check_label
+    baseline = rr.get("baseline_run_id")
+    if not baseline:
+        return ""
+    summ = row_to_dict(conn.execute(
+        "SELECT * FROM run_summary WHERE run_id = ?", (baseline,)
+    ).fetchone()) or {}
+    tasks = rows_to_dicts(conn.execute(
+        "SELECT check_type FROM tasks WHERE run_id = ?", (baseline,)
+    ).fetchall())
+    keyword_n = sum(1 for t in tasks if SECTION_MAP.get(str(t.get("check_type"))) == "Keyword Check")
+    read_n = sum(1 for t in tasks if SECTION_MAP.get(str(t.get("check_type"))) == "Readability")
+
+    def card(label: str, value: Any) -> str:
+        return f"<div class='card'><strong>{escape(label)}</strong><span class='kpi'>{safe(value)}</span></div>"
+
+    return f"""
+    <div class='section'>
+      <div class='section-header'><h3>Loaded from previous on-page audit</h3>
+        <a class='btn small secondary' href='/runs/{int(baseline)}'>Open baseline report</a></div>
+      <p class='muted small'>Website Health, Page Health, Keyword tasks and Readability tasks loaded from baseline Run {int(baseline)}.</p>
+      <div class='cards'>
+        {card('Pages (Website Health)', summ.get('total_pages') or 0)}
+        {card('Healthy pages', summ.get('healthy_count') or 0)}
+        {card('Needs work', summ.get('needs_work_count') or 0)}
+        {card('Critical', summ.get('critical_count') or 0)}
+        {card('Open tasks', summ.get('open_tasks') or 0)}
+        {card('Keyword tasks', keyword_n)}
+        {card('Readability tasks', read_n)}
+        {card('Avg readability', summ.get('avg_readability_score') if summ.get('avg_readability_score') is not None else 'Not Available')}
+      </div>
+    </div>
+    """
+
+
+def _connector_section(title: str, fetch_result: dict[str, Any], future_note: str) -> str:
+    """Part 6/7/8/9 scaffolding — render real rows when configured, else a clear banner."""
+    A = _ui()
+    safe = A.safe
+    if not fetch_result.get("configured"):
+        return f"""
+        <div class='section'>
+          <div class='section-header'><h3>{escape(title)}</h3><span class='pill NotAvailable'>Connector not configured</span></div>
+          <p class='muted'>{safe(fetch_result.get('message'))}</p>
+          <p class='muted small'>{escape(future_note)}</p>
+        </div>
+        """
+    return f"""
+    <div class='section'>
+      <div class='section-header'><h3>{escape(title)}</h3><span class='pill Healthy'>Connected</span></div>
+      <p class='muted'>{safe(fetch_result.get('message'))}</p>
+    </div>
+    """
+
+
+@router.get("/recurring-runs/{rid}", response_class=HTMLResponse)
+def recurring_report(rid: int):
+    A = _ui()
+    safe, status_class, filter_bar, check_label, site_name = (
+        A.safe, A.status_class, A.filter_bar, A.check_label, A.site_name,
+    )
+    with connect(DB_PATH) as conn:
+        rr = _load_recurring(conn, rid)
+        baseline_block = _baseline_loaded_block(conn, rr)
+    s = rr["summary"]
+
+    def card(label: str, value: Any, cls: str = "") -> str:
+        return f"<div class='card'><strong>{escape(label)}</strong><span class='kpi {cls}'>{safe(value)}</span></div>"
+
+    # 1. Executive summary
+    exec_summary = f"""
+    <div class='section'>
+      <div class='section-header'><h3>Executive Summary</h3>
+        <span class='pill'>Baseline Run {safe(rr.get('baseline_run_id'))} → Latest Run {safe(rr.get('compare_run_id'))}</span></div>
+      <div class='cards'>
+        {card('Fixed', s.get('fixed_count') or 0)}
+        {card('Improved', s.get('improved_count') or 0)}
+        {card('Still open', (s.get('still_open_count') or 0) + (s.get('declined_count') or 0))}
+        {card('Not rechecked', s.get('not_rechecked_count') or 0)}
+        {card('New opportunities', s.get('new_opportunities') or 0)}
+      </div>
+      <p>{safe(s.get('executive_summary'))}</p>
+    </div>
+    """
+
+    # 2/3. Issue recheck table (Part 5)
+    def recheck_row(r: dict[str, Any]) -> str:
+        result = str(r.get("result") or "")
+        page = r.get("page_url")
+        page_cell = (
+            f"<a href='{escape(str(page))}' target='_blank' rel='noopener'>{safe((urlparse(str(page)).path or '/')[:60])}</a>"
+            if page else "—"
+        )
+        return (
+            f"<tr class='frow' data-f='{_result_tag(result)}'>"
+            f"<td>{check_label(r.get('check_type'))}</td>"
+            f"<td>{page_cell}</td>"
+            f"<td>{safe(r.get('previous_status'))}</td>"
+            f"<td>{safe(r.get('current_status'))}</td>"
+            f"<td><span class='pill {_result_pill(result)}'>{safe(result)}</span></td>"
+            f"<td>{safe(r.get('what_found'))}</td>"
+            f"<td>{safe(r.get('recommendation'))}</td>"
+            f"<td>{safe(r.get('priority'))}</td>"
+            f"<td>{safe(r.get('done'))}</td>"
+            f"<td>{safe(r.get('next_action'))}</td></tr>"
+        )
+
+    recheck_rows = "".join(recheck_row(r) for r in rr["rechecks"])
+    if recheck_rows:
+        recheck_filters = [
+            ("all", "All"), ("fixed", "Fixed"), ("improved", "Improved"),
+            ("stillopen", "Still Open"), ("declined", "Declined"), ("notrechecked", "Not Rechecked"),
+        ]
+        recheck_section = f"""
+        <div class='section'>
+          <div class='section-header'><h3>Recheck Existing Issues</h3>
+            <span class='pill'>{len(rr['rechecks'])} issues</span></div>
+          {filter_bar('recheck', recheck_filters)}
+          <table id='recheck'><tr><th>Issue</th><th>Page URL</th><th>Previous Status</th><th>Current Status</th>
+            <th>Result</th><th>What We Found</th><th>Recommendation</th><th>Priority</th><th>Done?</th><th>Next Action</th></tr>
+            {recheck_rows}</table>
+        </div>
+        """
+    else:
+        recheck_section = (
+            "<div class='section'><div class='section-header'><h3>Recheck Existing Issues</h3></div>"
+            "<p class='muted'>No open issues were recorded in the baseline audit — nothing to recheck.</p></div>"
+        )
+
+    # 5/6/7/8. External connectors (graceful not-configured in Phase 1)
+    gsc_section = _connector_section(
+        "Search Console Insights",
+        search_console_service.fetch_query_report(rr.get("gsc_property")),
+        "When connected: queries by page, low-CTR opportunities, striking-distance and cannibalization — "
+        "labeled as Clicks / Impressions / CTR / Average Position (never invented search volume).",
+    )
+    trends_section = _connector_section(
+        "Google Trends Insights",
+        trends_service.fetch_trends_report(niche=rr.get("website_niche")),
+        "When connected: rising / stable / declining / seasonal direction for niche and suggested keywords.",
+    )
+    ga4_section = _connector_section(
+        "GA4 Behavior Insights",
+        ga4_service.fetch_behavior_report(rr.get("ga4_property")),
+        "When connected: engagement rate, bounce rate, weak pages with SEO traffic but poor behavior.",
+    )
+    blog_section = """
+    <div class='section'>
+      <div class='section-header'><h3>Blog Opportunities</h3><span class='pill NotAvailable'>Later phase</span></div>
+      <p class='muted'>Blog opportunity synthesis (keyword gaps + Search Console + Trends + GA4 weak pages + RSS) is implemented in a later phase.</p>
+    </div>
+    """
+
+    # 9. Recurring task list (inline preview + link)
+    task_rows = "".join(
+        f"<tr class='frow' data-f='{escape(str(t.get('status') or 'Open').lower())}'>"
+        f"<td>{safe(t.get('task'))}</td><td>{safe(t.get('category'))}</td>"
+        f"<td>{safe((urlparse(str(t.get('page_url') or '')).path or '') or '—')}</td>"
+        f"<td>{safe(t.get('priority'))}</td><td>{safe(t.get('recommendation'))}</td>"
+        f"<td>{safe(t.get('status'))}</td><td>{safe(t.get('recheck_needed'))}</td></tr>"
+        for t in rr["tasks"]
+    )
+    tasks_section = f"""
+    <div class='section'>
+      <div class='section-header'><h3>Recurring Task List</h3>
+        <a class='btn small secondary' href='/recurring-runs/{rid}/tasks'>Open full task board</a></div>
+      <table><tr><th>Task</th><th>Category</th><th>Page</th><th>Priority</th><th>Recommendation</th><th>Status</th><th>Recheck?</th></tr>
+        {task_rows or "<tr><td colspan='7' class='muted'>No recurring tasks — everything is fixed or there were no issues.</td></tr>"}</table>
+    </div>
+    """
+
+    # 10. Next actions
+    next_items = [
+        f"<li>{safe(r.get('next_action'))} <span class='muted small'>({check_label(r.get('check_type'))})</span></li>"
+        for r in rr["rechecks"] if str(r.get("result")) != "Fixed"
+    ][:12]
+    next_section = (
+        "<div class='section'><div class='section-header'><h3>Next Actions</h3></div><ul>"
+        + ("".join(next_items) or "<li class='muted'>No follow-up actions — all rechecked issues are fixed.</li>")
+        + "</ul></div>"
+    )
+
+    body = f"""
+    <div class='report-head'>
+      <h1 class='report-title'>Final Recurring SEO Report · {safe(site_name(rr['domain']))}</h1>
+      <p class='muted'><a href='/projects/{rr['pid']}'>← {safe(site_name(rr['domain']))}</a> ·
+        {safe(rr.get('created_at'))} · run type: {safe(rr.get('run_type'))} ·
+        schedule: {safe(rr.get('schedule_frequency'))}</p>
+    </div>
+    {exec_summary}
+    {baseline_block}
+    {recheck_section}
+    {gsc_section}
+    {trends_section}
+    {ga4_section}
+    {blog_section}
+    {tasks_section}
+    {next_section}
+    """
+    return A.html_page(f"Recurring SEO Report · {site_name(rr['domain'])}", body)
+
+
+@router.get("/recurring-runs/{rid}/tasks", response_class=HTMLResponse)
+def recurring_tasks_board(rid: int):
+    A = _ui()
+    safe, filter_bar = A.safe, A.filter_bar
+    with connect(DB_PATH) as conn:
+        rr = _load_recurring(conn, rid)
+    rows = "".join(
+        f"<tr class='frow' data-f='{escape(str(t.get('status') or 'Open').lower())} {escape(str(t.get('priority') or '').lower())}'>"
+        f"<td>{safe(t.get('task'))}</td><td>{safe(t.get('category'))}</td>"
+        f"<td>{safe(t.get('page_url'))}</td><td>{safe(t.get('priority'))}</td>"
+        f"<td>{safe(t.get('what_found'))}</td><td>{safe(t.get('recommendation'))}</td>"
+        f"<td>{safe(t.get('owner'))}</td><td>{safe(t.get('status'))}</td>"
+        f"<td>{safe(t.get('due_date'))}</td><td>{safe(t.get('recheck_needed'))}</td></tr>"
+        for t in rr["tasks"]
+    )
+    filters = [("all", "All"), ("open", "Open"), ("in progress", "In Progress"), ("done", "Done"), ("skipped", "Skipped")]
+    body = f"""
+    <div class='page-head'><h1>Recurring Task List</h1>
+      <a class='btn secondary' href='/recurring-runs/{rid}'>← Back to report</a></div>
+    <p class='muted'>{A.site_name(rr['domain'])} · recurring run {rid}</p>
+    {filter_bar('rtasks', filters)}
+    <table id='rtasks'><tr><th>Task</th><th>Category</th><th>Page URL</th><th>Priority</th>
+      <th>What We Found</th><th>Recommendation</th><th>Owner</th><th>Status</th><th>Due</th><th>Recheck?</th></tr>
+      {rows or "<tr><td colspan='10' class='muted'>No recurring tasks.</td></tr>"}</table>
+    """
+    return A.html_page(f"Recurring Tasks · {A.site_name(rr['domain'])}", body)
+
+
+# --------------------------------------------------------------------------- #
+# Embeddable block for the project page (called by app.project_detail)
+# --------------------------------------------------------------------------- #
+def project_recurring_block(conn, project_id: int) -> str:
+    """Latest recurring report card + collapsed history, shown on the project page.
+    Defensive: returns a minimal block if the recurring tables don't exist yet."""
+    A = _ui()
+    safe = A.safe
+    try:
+        runs = rows_to_dicts(conn.execute(
+            "SELECT * FROM recurring_runs WHERE project_id = ? ORDER BY id DESC", (project_id,)
+        ).fetchall())
+    except Exception:
+        runs = []
+    new_btn = f"<a class='btn secondary' href='/projects/{project_id}/recurring/new'>Run Recurring SEO Check</a>"
+    if not runs:
+        return (
+            "<div class='section'><div class='section-header'><h3>Off-Page / Recurring SEO</h3></div>"
+            f"<p class='muted'>No recurring checks yet. {new_btn}</p></div>"
+        )
+    latest = runs[0]
+    summ = row_to_dict(conn.execute(
+        "SELECT * FROM recurring_report_summary WHERE recurring_run_id = ?", (int(latest["id"]),)
+    ).fetchone()) or {}
+    history = "".join(
+        f"<tr class='frow'><td><a href='/recurring-runs/{int(r['id'])}'>Recurring {int(r['id'])}</a></td>"
+        f"<td>{safe(r.get('created_at'))}</td><td>{safe(r.get('run_type'))}</td>"
+        f"<td>{safe(r.get('schedule_frequency'))}</td></tr>"
+        for r in runs
+    )
+    return f"""
+    <div class='section'>
+      <div class='section-header'><h3>Off-Page / Recurring SEO</h3>{new_btn}</div>
+      <div class='cards'>
+        <div class='card'><strong>Latest recurring report</strong><span class='kpi' style='font-size:16px'>{safe(latest.get('created_at'))}</span></div>
+        <div class='card'><strong>Fixed</strong><span class='kpi'>{safe(summ.get('fixed_count') or 0)}</span></div>
+        <div class='card'><strong>Still open</strong><span class='kpi'>{safe((summ.get('still_open_count') or 0) + (summ.get('declined_count') or 0))}</span></div>
+        <div class='card'><strong>Not rechecked</strong><span class='kpi'>{safe(summ.get('not_rechecked_count') or 0)}</span></div>
+      </div>
+      <p><a class='btn' href='/recurring-runs/{int(latest['id'])}'>Open latest recurring report</a></p>
+      <details class='tree'><summary>Recurring run history ({len(runs)})</summary>
+        <table><tr><th>Run</th><th>Date</th><th>Type</th><th>Schedule</th></tr>{history}</table>
+      </details>
+    </div>
+    """

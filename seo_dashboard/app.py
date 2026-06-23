@@ -1775,6 +1775,7 @@ def project_detail(project_id: int):
             """,
             (project_id,),
         ).fetchall())
+        recurring_block = project_recurring_block(conn, project_id)
 
     def info(label: str, value: Any) -> str:
         return f"<div class='card'><strong>{escape(label)}</strong><span class='kpi' style='font-size:16px'>{safe(value or 'Not set')}</span></div>"
@@ -1834,7 +1835,10 @@ def project_detail(project_id: int):
     body = f"""
     <div class='page-head'>
       <h1>{safe(site_name(project['domain']))}{archived_badge}</h1>
-      <a class='btn' href='/audits/new?project_id={project_id}'>↻ Re-crawl Website</a>
+      <div>
+        <a class='btn' href='/audits/new?project_id={project_id}'>↻ Re-crawl Website</a>
+        <a class='btn secondary' href='/projects/{project_id}/recurring/new'>↺ Off-Page / Recurring SEO</a>
+      </div>
     </div>
     <p class='muted'><a href='/'>← All websites</a> · <a href='{safe(project['domain'])}' target='_blank' rel='noopener'>{safe(project['domain'])}</a> · {lifecycle}</p>
     <div class='cards'>
@@ -1844,6 +1848,7 @@ def project_detail(project_id: int):
       {info('Type', project.get('website_type'))}
     </div>
     {latest_summary}
+    {recurring_block}
     <details class='tree'>
       <summary>Run history ({len(runs)})</summary>
       {filter_bar('pruns', STATUS_FILTERS)}
@@ -2523,40 +2528,51 @@ def page_detail(page_id: int):
         ext = f" <a href='{escape(u)}' target='_blank' rel='noopener' title='Open live URL'>↗</a>" if u else ""
         return inner + ext
 
+    # Visible table shows INCOMING content links only — pages that link TO this page.
+    # Outgoing rows stay in internal_link_evidence (useful internally) but are hidden
+    # here; a future optional toggle can surface them.
+    incoming = [ev for ev in link_evidence if str(ev.get("direction")) == "Incoming"]
+
+    def _ev_found(ev: dict[str, Any]) -> str:
+        src = escape((urlparse(str(ev.get("source_url") or "")).path or "/")[:60] or "/")
+        anchor = str(ev.get("anchor_text") or "").strip()
+        anchor_txt = f"“{escape(anchor)}”" if anchor else "an empty anchor"
+        mt = str(ev.get("match_type") or "").strip()
+        match_txt = f" Anchor ↔ keyword match: {escape(mt)}." if mt else ""
+        return f"This page is linked from {src} using {anchor_txt}.{match_txt}"
+
     ev_rows = ""
-    for ev in link_evidence:
-        is_in = str(ev.get("direction")) == "Incoming"
+    for ev in incoming:
         ev_rows += (
-            f"<tr class='frow' data-f='{filter_tag(ev.get('status'))} {('incoming' if is_in else 'outgoing')}'>"
+            f"<tr class='frow' data-f='{filter_tag(ev.get('status'))} incoming'>"
             f"<td>{safe(ev.get('direction'))}</td>"
-            f"<td>{_page_link(ev.get('source_url'), ev.get('source_page_id'), current=not is_in)}</td>"
-            f"<td>{_page_link(ev.get('target_url'), ev.get('target_page_id'), current=is_in)}</td>"
+            f"<td>{_page_link(ev.get('source_url'), ev.get('source_page_id'), current=False)}</td>"
+            f"<td>{_page_link(ev.get('target_url'), ev.get('target_page_id'), current=True)}</td>"
             f"<td>{safe(ev.get('anchor_text') or '(empty)')}</td>"
             f"<td class='small muted'>{safe((ev.get('anchor_context') or '')[:160])}</td>"
             f"<td>{safe(ev.get('match_type'))}</td>"
             f"<td>{safe(ev.get('score'))}</td>"
             f"<td><span class='pill {status_class(ev.get('status'))}'>{safe(ev.get('status'))}</span></td>"
+            f"<td>{_ev_found(ev)}</td>"
             f"<td>{safe(ev.get('recommendation'))}</td></tr>"
         )
-    in_count = sum(1 for ev in link_evidence if str(ev.get("direction")) == "Incoming")
-    out_count = len(link_evidence) - in_count
-    ev_kw = next((str(ev.get("keyword")) for ev in link_evidence if ev.get("keyword")), "")
-    if link_evidence:
+    ev_kw = next((str(ev.get("keyword")) for ev in incoming if ev.get("keyword")), "")
+    if incoming:
         ev_note = f"Checked against the current keyword “{escape(ev_kw)}”. " if ev_kw else ""
         evidence_section = f"""
         <div id='internal-links' class='section'>
           <div class='section-header'><h3>Internal Link Evidence</h3>
-            <span class='pill'>{in_count} incoming · {out_count} outgoing · content links only</span></div>
-          <p class='muted small'>{ev_note}Header, footer, navigation, menu and cookie-banner links are excluded. Click a source/target to open its page report; ↗ opens the live URL.</p>
-          {filter_bar('linkev', [("all", "All"), ("incoming", "Incoming"), ("outgoing", "Outgoing"), ("healthy", "Healthy"), ("needswork", "Needs Work")])}
-          <table id='linkev'><tr><th>Direction</th><th>Source Page</th><th>Target Page</th><th>Anchor Text</th><th>Context</th><th>Match Type</th><th>Score</th><th>Status</th><th>Recommendation</th></tr>{ev_rows}</table>
+            <span class='pill'>{len(incoming)} incoming · content links only</span></div>
+          <p class='muted small'>{ev_note}Showing incoming links only — pages that link <em>to</em> this page. Header, footer, navigation, menu and cookie-banner links are excluded. Click a source to open its page report; ↗ opens the live URL.</p>
+          {filter_bar('linkev', [("all", "All"), ("healthy", "Healthy"), ("needswork", "Needs Work")])}
+          <table id='linkev'><tr><th>Direction</th><th>Source Page</th><th>Target Page</th><th>Anchor Text</th><th>Context</th><th>Match Type</th><th>Score</th><th>Status</th><th>What We Found</th><th>Recommendation</th></tr>{ev_rows}</table>
         </div>
         """
     else:
         evidence_section = """
         <div id='internal-links' class='section'>
           <div class='section-header'><h3>Internal Link Evidence</h3></div>
-          <p class='muted'>No per-link evidence stored for this page (audits from older runs don't have it — run a new audit), or this page has no content-body internal links.</p>
+          <p class='muted'>No content-body internal links point to this page after excluding header/footer/navigation.</p>
         </div>
         """
 
@@ -2618,3 +2634,11 @@ def task_board(run_id: int):
         </div>
         """,
     )
+
+
+# --- Off-Page / Recurring SEO module ------------------------------------------
+# Mounted last, after all shared helpers above are defined, so recurring.py can
+# import them lazily at request time without any circular-import issue.
+from .recurring import router as recurring_router, project_recurring_block  # noqa: E402
+
+app.include_router(recurring_router)

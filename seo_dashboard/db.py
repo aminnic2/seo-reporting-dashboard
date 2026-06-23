@@ -216,6 +216,140 @@ CREATE TABLE IF NOT EXISTS run_summary (
     rich_snippet_missing_pages INTEGER,
     FOREIGN KEY(run_id) REFERENCES runs(id)
 );
+
+-- Off-Page / Recurring SEO module. Added additively -- never drops existing data.
+CREATE TABLE IF NOT EXISTS recurring_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL,
+    baseline_run_id INTEGER,
+    compare_run_id INTEGER,
+    status TEXT NOT NULL DEFAULT 'complete',
+    run_type TEXT DEFAULT 'manual',
+    schedule_frequency TEXT,
+    website_niche TEXT,
+    description TEXT,
+    competitor_suggestions TEXT,
+    keyword_suggestions TEXT,
+    gsc_property TEXT,
+    ga4_property TEXT,
+    notes TEXT,
+    settings_json TEXT,
+    created_by_user_id INTEGER,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    completed_at TEXT,
+    FOREIGN KEY(project_id) REFERENCES projects(id),
+    FOREIGN KEY(baseline_run_id) REFERENCES runs(id),
+    FOREIGN KEY(compare_run_id) REFERENCES runs(id)
+);
+
+CREATE TABLE IF NOT EXISTS recurring_issue_rechecks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    recurring_run_id INTEGER NOT NULL,
+    page_id INTEGER,
+    page_url TEXT,
+    check_type TEXT,
+    issue TEXT,
+    previous_status TEXT,
+    current_status TEXT,
+    result TEXT,
+    what_found TEXT,
+    recommendation TEXT,
+    priority TEXT,
+    done TEXT DEFAULT 'No',
+    next_action TEXT,
+    FOREIGN KEY(recurring_run_id) REFERENCES recurring_runs(id)
+);
+
+CREATE TABLE IF NOT EXISTS gsc_query_checks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    recurring_run_id INTEGER NOT NULL,
+    page_url TEXT,
+    query TEXT,
+    clicks INTEGER,
+    impressions INTEGER,
+    ctr REAL,
+    avg_position REAL,
+    opportunity_type TEXT,
+    what_found TEXT,
+    recommendation TEXT,
+    FOREIGN KEY(recurring_run_id) REFERENCES recurring_runs(id)
+);
+
+CREATE TABLE IF NOT EXISTS trend_checks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    recurring_run_id INTEGER NOT NULL,
+    keyword TEXT,
+    trend_direction TEXT,
+    region TEXT,
+    timeframe TEXT,
+    what_found TEXT,
+    recommendation TEXT,
+    suggested_action TEXT,
+    FOREIGN KEY(recurring_run_id) REFERENCES recurring_runs(id)
+);
+
+CREATE TABLE IF NOT EXISTS ga4_behavior_checks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    recurring_run_id INTEGER NOT NULL,
+    page_url TEXT,
+    sessions INTEGER,
+    engagement_rate REAL,
+    bounce_rate REAL,
+    avg_engagement_time REAL,
+    conversions REAL,
+    weak_page_reason TEXT,
+    what_found TEXT,
+    recommendation TEXT,
+    FOREIGN KEY(recurring_run_id) REFERENCES recurring_runs(id)
+);
+
+CREATE TABLE IF NOT EXISTS blog_opportunities (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    recurring_run_id INTEGER NOT NULL,
+    blog_topic TEXT,
+    target_keyword TEXT,
+    source_of_opportunity TEXT,
+    search_demand_evidence TEXT,
+    suggested_title TEXT,
+    suggested_outline TEXT,
+    internal_links_to_add TEXT,
+    suggested_anchor_text TEXT,
+    external_link_suggestions TEXT,
+    priority TEXT,
+    what_found TEXT,
+    recommendation TEXT,
+    FOREIGN KEY(recurring_run_id) REFERENCES recurring_runs(id)
+);
+
+CREATE TABLE IF NOT EXISTS recurring_tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    recurring_run_id INTEGER NOT NULL,
+    task TEXT,
+    category TEXT,
+    page_url TEXT,
+    priority TEXT,
+    what_found TEXT,
+    recommendation TEXT,
+    owner TEXT,
+    status TEXT DEFAULT 'Open',
+    due_date TEXT,
+    recheck_needed TEXT DEFAULT 'No',
+    FOREIGN KEY(recurring_run_id) REFERENCES recurring_runs(id)
+);
+
+CREATE TABLE IF NOT EXISTS recurring_report_summary (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    recurring_run_id INTEGER NOT NULL UNIQUE,
+    total_issues INTEGER,
+    fixed_count INTEGER,
+    still_open_count INTEGER,
+    improved_count INTEGER,
+    declined_count INTEGER,
+    not_rechecked_count INTEGER,
+    new_opportunities INTEGER,
+    executive_summary TEXT,
+    FOREIGN KEY(recurring_run_id) REFERENCES recurring_runs(id)
+);
 """
 
 
