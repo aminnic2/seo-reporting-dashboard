@@ -611,52 +611,118 @@ def _gsc_section(conn, rr: dict[str, Any]) -> str:
         </div>
         """
 
-    def opp_tag(o: str) -> str:
-        return {"Low CTR": "lowctr", "Striking distance": "striking", "Cannibalization": "cannibalization"}.get(o or "", "noopp")
+    # --- rows exist: success summary + opportunities (with tasks) + early signals
+    total_queries = len(rows)
+    total_impr = sum(int(r.get("impressions") or 0) for r in rows)
+    total_clicks = sum(int(r.get("clicks") or 0) for r in rows)
+    threshold = getattr(search_console_service, "MIN_IMPRESSIONS_STRIKING", 30)
+
+    opportunities = [r for r in rows if r.get("opportunity_type")]
+    early = [r for r in rows if not r.get("opportunity_type")]
+    low = sum(1 for r in opportunities if r.get("opportunity_type") == "Low CTR")
+    sd = sum(1 for r in opportunities if r.get("opportunity_type") == "Striking distance")
+    can = sum(1 for r in opportunities if r.get("opportunity_type") == "Cannibalization")
+
+    def card(label: str, value: Any) -> str:
+        return f"<div class='card'><strong>{escape(label)}</strong><span class='kpi' style='font-size:20px'>{safe(value)}</span></div>"
+
+    def page_cell(page: str) -> str:
+        return (
+            f"<a href='{escape(page)}' target='_blank' rel='noopener' title='{escape(page)}'>{safe((urlparse(page).path or '/')[:60])}</a>"
+            if page else "—"
+        )
 
     def opp_pill(o: str) -> str:
         return {"Cannibalization": "Critical", "Striking distance": "NeedsWork", "Low CTR": "NeedsWork"}.get(o or "", "Healthy")
 
-    low = sum(1 for r in rows if r.get("opportunity_type") == "Low CTR")
-    sd = sum(1 for r in rows if r.get("opportunity_type") == "Striking distance")
-    can = sum(1 for r in rows if r.get("opportunity_type") == "Cannibalization")
+    def opp_tag(o: str) -> str:
+        return {"Low CTR": "lowctr", "Striking distance": "striking", "Cannibalization": "cannibalization"}.get(o or "", "noopp")
 
-    trows = ""
-    for r in rows:
-        o = str(r.get("opportunity_type") or "")
-        ctr = float(r.get("ctr") or 0.0)
-        pos = float(r.get("avg_position") or 0.0)
-        page = str(r.get("page_url") or "")
-        page_cell = (
-            f"<a href='{escape(page)}' target='_blank' rel='noopener' title='{escape(page)}'>{safe((urlparse(page).path or '/')[:60])}</a>"
-            if page else "—"
-        )
-        trows += (
-            f"<tr class='frow' data-f='{opp_tag(o)}'>"
-            f"<td>{page_cell}</td>"
-            f"<td>{safe(r.get('query'))}</td>"
-            f"<td>{safe(int(r.get('clicks') or 0))}</td>"
-            f"<td>{safe(int(r.get('impressions') or 0))}</td>"
-            f"<td>{ctr * 100:.1f}%</td>"
-            f"<td>{pos:.1f}</td>"
-            f"<td><span class='pill {opp_pill(o)}'>{safe(o or '—')}</span></td>"
-            f"<td>{safe(r.get('what_found'))}</td>"
-            f"<td>{safe(r.get('recommendation'))}</td></tr>"
-        )
+    # Success summary (rows exist).
+    summary = f"""
+      <p class='muted'><strong>Real Search Console data loaded.</strong> Queries by page over the last 28 days —
+        metrics are Clicks · Impressions · CTR · Average Position (Search Console does not provide monthly search volume).</p>
+      <div class='cards'>
+        {card('Total queries', f'{total_queries:,}')}
+        {card('Total impressions', f'{total_impr:,}')}
+        {card('Total clicks', f'{total_clicks:,}')}
+        {card('Date range', 'Last 28 days')}
+      </div>
+    """
 
-    filters = [("all", "All"), ("lowctr", "Low CTR"), ("striking", "Striking distance"),
-               ("cannibalization", "Cannibalization"), ("noopp", "Other queries")]
-    return f"""
+    # Opportunities (each made a recurring task) — or a clear explanation when none qualified.
+    if opportunities:
+        orows = ""
+        for r in opportunities:
+            o = str(r.get("opportunity_type") or "")
+            ctr = float(r.get("ctr") or 0.0)
+            pos = float(r.get("avg_position") or 0.0)
+            orows += (
+                f"<tr class='frow' data-f='{opp_tag(o)}'>"
+                f"<td>{page_cell(str(r.get('page_url') or ''))}</td>"
+                f"<td>{safe(r.get('query'))}</td>"
+                f"<td>{safe(int(r.get('clicks') or 0))}</td>"
+                f"<td>{safe(int(r.get('impressions') or 0))}</td>"
+                f"<td>{ctr * 100:.1f}%</td>"
+                f"<td>{pos:.1f}</td>"
+                f"<td><span class='pill {opp_pill(o)}'>{safe(o)}</span></td>"
+                f"<td>{safe(r.get('what_found'))}</td>"
+                f"<td>{safe(r.get('recommendation'))}</td></tr>"
+            )
+        opp_filters = [("all", "All"), ("lowctr", "Low CTR"), ("striking", "Striking distance"), ("cannibalization", "Cannibalization")]
+        opp_block = f"""
+      <div class='section-header' style='margin:14px 0 6px'><strong style='font-size:15px'>Opportunities</strong>
+        <span class='pill'>{len(opportunities)} · {low} low-CTR · {sd} striking · {can} cannibalization</span></div>
+      {filter_bar('gscopp', opp_filters)}
+      <table id='gscopp'><tr><th>Page URL</th><th>Query</th><th>Clicks</th><th>Impressions</th><th>CTR</th>
+        <th>Average Position</th><th>Opportunity Type</th><th>What We Found</th><th>Recommendation</th></tr>{orows}</table>
+        """
+    else:
+        opp_block = f"""
+      <div style='background:#fef6e3;border-radius:8px;padding:12px 14px;margin:14px 0'>
+        <p style='margin:0 0 4px'><strong>No qualified opportunities met the minimum thresholds yet.</strong></p>
+        <p class='muted' style='margin:0'>Most queries have low impressions, so no tasks were created to avoid noisy
+          recommendations. The queries are listed below as early signals (informational only).</p>
+      </div>
+        """
+
+    main_section = f"""
     <div class='section'>
       <div class='section-header'><h3>Search Console Query Check</h3>
-        <span class='pill'>{len(rows)} queries · {low} low-CTR · {sd} striking · {can} cannibalization</span></div>
-      <p class='muted small'>Queries by page over the last 28 days. Metrics are Clicks · Impressions · CTR ·
-        Average Position — Search Console does not provide monthly search volume.</p>
-      {filter_bar('gsc', filters)}
-      <table id='gsc'><tr><th>Page URL</th><th>Query</th><th>Clicks</th><th>Impressions</th><th>CTR</th>
-        <th>Average Position</th><th>Opportunity Type</th><th>What We Found</th><th>Recommendation</th></tr>{trows}</table>
+        <span class='pill Healthy'>Real data · {len(opportunities)} opportunities</span></div>
+      {summary}
+      {opp_block}
     </div>
     """
+
+    # Early signals — informational only; never produces recurring tasks.
+    early_section = ""
+    if early:
+        srows = ""
+        for r in early:
+            ctr = float(r.get("ctr") or 0.0)
+            pos = float(r.get("avg_position") or 0.0)
+            srows += (
+                f"<tr class='frow'>"
+                f"<td>{page_cell(str(r.get('page_url') or ''))}</td>"
+                f"<td>{safe(r.get('query'))}</td>"
+                f"<td>{safe(int(r.get('clicks') or 0))}</td>"
+                f"<td>{safe(int(r.get('impressions') or 0))}</td>"
+                f"<td>{ctr * 100:.1f}%</td>"
+                f"<td>{pos:.1f}</td></tr>"
+            )
+        early_section = f"""
+    <div class='section'>
+      <div class='section-header'><h3>Early signals</h3>
+        <span class='pill NotAvailable'>Informational · low confidence · no tasks</span></div>
+      <p class='muted small'>Queries that didn't meet the opportunity thresholds (most have low impressions, under
+        {threshold} in the last 28 days). Shown for visibility only — no recurring tasks are created from these, and no
+        search volume is implied.</p>
+      <table id='gscearly'><tr><th>Page URL</th><th>Query</th><th>Clicks</th><th>Impressions</th><th>CTR</th><th>Average Position</th></tr>{srows}</table>
+    </div>
+    """
+
+    return main_section + early_section
 
 
 @router.get("/recurring-runs/{rid}", response_class=HTMLResponse)
