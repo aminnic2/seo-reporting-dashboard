@@ -78,7 +78,13 @@ a separate, clearly-labeled source — never invented.
   Trends rendered as graceful "not configured".
 - **Phase 2** ✅ Search Console Query Check — real GSC via service account (env-var creds),
   stored in `gsc_query_checks`, tasks for real opportunities only.
-- **Phase 3** ⏳ GA4 Behavior Check (still stub).
+- **Phase 3** ✅ GA4 Behavior Check — real GA4 Data API v1beta via the existing
+  `google-api-python-client` (no new deps). Landing-page dimension
+  (`landingPagePlusQueryString`) with graceful fallback to `pagePath` (report labeled
+  accordingly). Stored in `ga4_behavior_checks` (added `users`+`views` columns) idempotently;
+  tasks only for weak pages (high traffic/views + low engagement, weak landing). Metrics:
+  sessions/users/views/engagement rate/bounce rate/avg engagement time per session — no
+  conversions/revenue. Creds env-only: `GA4_SERVICE_ACCOUNT_FILE` or `GA4_CREDENTIALS_JSON`.
 - **Phase 4** ⏳ Google Trends Check (still stub).
 - **Phase 5** ⏳ Blog Opportunity Check.
 - **Phase 6** ⏳ Scheduling + live re-crawl recheck.

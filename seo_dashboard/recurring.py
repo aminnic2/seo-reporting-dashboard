@@ -338,6 +338,93 @@ def _run_gsc_check(conn, recurring_run_id: int, gsc_property: str | None) -> dic
 
 
 # --------------------------------------------------------------------------- #
+# GA4 Behavior Check (Phase 3) — fetch at run time, store idempotently
+# --------------------------------------------------------------------------- #
+GA4_STORE_CAP = 300  # max page/landing rows stored per recurring run (weak pages first)
+
+
+def _run_ga4_check(conn, recurring_run_id: int, ga4_property: str | None) -> dict[str, Any]:
+    """Fetch GA4 behavior data and store it for this recurring run, creating recurring
+    tasks ONLY for real weak-behavior pages. Idempotent per recurring_run_id
+    (delete + reinsert) and fully failure-tolerant: any problem stores nothing and
+    leaves the recurring run intact (the report then shows a clear banner). Never writes
+    the unused conversions column, and never fabricates traffic/conversions/revenue."""
+    try:
+        conn.execute("DELETE FROM ga4_behavior_checks WHERE recurring_run_id = ?", (recurring_run_id,))
+        conn.execute(
+            "DELETE FROM recurring_tasks WHERE recurring_run_id = ? AND category = ?",
+            (recurring_run_id, "GA4"),
+        )
+    except Exception:
+        pass
+
+    try:
+        result = ga4_service.fetch_behavior_report(ga4_property)
+    except Exception as e:  # adapter already guards; belt-and-suspenders
+        return {"configured": False, "message": f"GA4 unavailable: {e}", "stored": 0, "tasks": 0}
+
+    # Persist which dimension was used (landing page vs page) for the report label,
+    # without a schema change — stored on the existing settings_json column.
+    label = result.get("dimension_label")
+    if label:
+        try:
+            row = row_to_dict(conn.execute(
+                "SELECT settings_json FROM recurring_runs WHERE id = ?", (recurring_run_id,)
+            ).fetchone()) or {}
+            sj = json.loads(row.get("settings_json") or "{}")
+            sj["ga4_dimension_label"] = label
+            conn.execute("UPDATE recurring_runs SET settings_json = ? WHERE id = ?", (json.dumps(sj), recurring_run_id))
+        except Exception:
+            pass
+
+    rows = result.get("rows") or []
+    if not rows:
+        return {"configured": result.get("configured", False), "message": result.get("message"), "stored": 0, "tasks": 0}
+
+    # Weak pages first, then highest-traffic; cap the stored set.
+    rows_sorted = sorted(rows, key=lambda r: (0 if r.get("weak_page_reason") else 1, -(int(r.get("sessions") or 0))))
+    stored = tasks = 0
+    for r in rows_sorted[:GA4_STORE_CAP]:
+        er = r.get("engagement_rate")
+        br = r.get("bounce_rate")
+        aet = r.get("avg_engagement_time")
+        conn.execute(
+            """
+            INSERT INTO ga4_behavior_checks (
+                recurring_run_id, page_url, sessions, users, views, engagement_rate,
+                bounce_rate, avg_engagement_time, weak_page_reason, what_found, recommendation
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                recurring_run_id, r.get("page_url"), int(r.get("sessions") or 0), int(r.get("users") or 0),
+                int(r.get("views") or 0),
+                (float(er) if er is not None else None),
+                (float(br) if br is not None else None),
+                (float(aet) if aet is not None else None),
+                (r.get("weak_page_reason") or None), r.get("what_found"), r.get("recommendation"),
+            ),
+        )
+        stored += 1
+        reason = r.get("weak_page_reason") or ""
+        if reason:
+            priority = "High" if int(r.get("sessions") or 0) >= ga4_service.HIGH_SESSIONS else "Medium"
+            conn.execute(
+                """
+                INSERT INTO recurring_tasks (
+                    recurring_run_id, task, category, page_url, priority, what_found,
+                    recommendation, status, recheck_needed
+                ) VALUES (?, ?, 'GA4', ?, ?, ?, ?, 'Open', 'No')
+                """,
+                (
+                    recurring_run_id, f"{reason}: {r.get('page_url')}", r.get("page_url"), priority,
+                    r.get("what_found"), r.get("recommendation"),
+                ),
+            )
+            tasks += 1
+    return {"configured": True, "message": result.get("message"), "stored": stored, "tasks": tasks}
+
+
+# --------------------------------------------------------------------------- #
 # Routes — form
 # --------------------------------------------------------------------------- #
 @router.get("/projects/{project_id}/recurring/new", response_class=HTMLResponse)
@@ -490,6 +577,10 @@ def recurring_create(
             _run_gsc_check(conn, recurring_run_id, gsc_property or None)
         except Exception:
             pass  # Search Console must never break recurring-run creation
+        try:
+            _run_ga4_check(conn, recurring_run_id, ga4_property or None)
+        except Exception:
+            pass  # GA4 must never break recurring-run creation
         conn.commit()
     return RedirectResponse(f"/recurring-runs/{recurring_run_id}", status_code=303)
 
@@ -725,6 +816,162 @@ def _gsc_section(conn, rr: dict[str, Any]) -> str:
     return main_section + early_section
 
 
+def _ga4_section(conn, rr: dict[str, Any]) -> str:
+    """Render GA4 Behavior Insights from the rows stored for this run. Never fetches
+    live; shows an honest banner when there is no stored data. Engagement and bounce
+    rates are shown as percentages (GA4 returns 0–1 fractions); average engagement time
+    is labeled per session. No conversions/revenue are shown."""
+    A = _ui()
+    safe, filter_bar = A.safe, A.filter_bar
+    rid = int(rr["id"])
+    rows = rows_to_dicts(conn.execute(
+        "SELECT * FROM ga4_behavior_checks WHERE recurring_run_id = ? ORDER BY sessions DESC, id",
+        (rid,),
+    ).fetchall())
+
+    if not rows:
+        prop = str(rr.get("ga4_property") or "").strip()
+        if not prop:
+            msg = ("No GA4 property was set on this recurring run. Add one (properties/123456789) on the "
+                   "recurring form and run again to pull behavior data.")
+        elif ga4_service.is_configured():
+            msg = ("Connected, but no GA4 behavior data was stored for this run. The property may have no data "
+                   "for the last 28 days, the service account may lack access to it, or the API was unavailable "
+                   "when the run executed — re-run the recurring check to retry.")
+        else:
+            msg = ga4_service.status_message()
+        return f"""
+        <div class='section'>
+          <div class='section-header'><h3>GA4 Behavior Insights</h3>
+            <span class='pill NotAvailable'>Connector not configured / no data</span></div>
+          <p class='muted'>{safe(msg)}</p>
+          <p class='muted small'>When available, metrics are Sessions · Users · Views · Engagement rate ·
+            Bounce rate · Average engagement time per session. No conversions or revenue are pulled.</p>
+        </div>
+        """
+
+    total_sessions = sum(int(r.get("sessions") or 0) for r in rows)
+    total_users = sum(int(r.get("users") or 0) for r in rows)
+    total_views = sum(int(r.get("views") or 0) for r in rows)
+
+    try:
+        sj = json.loads(rr.get("settings_json") or "{}")
+    except Exception:
+        sj = {}
+    dim_label = sj.get("ga4_dimension_label")
+    if dim_label == "landing page":
+        scope, scope_note = "Landing-page behavior", ""
+    elif dim_label == "page":
+        scope, scope_note = "Page behavior", " (landing-page dimension unavailable — fell back to page paths)"
+    else:
+        scope, scope_note = "Behavior", ""
+
+    weak = [r for r in rows if r.get("weak_page_reason")]
+    early = [r for r in rows if not r.get("weak_page_reason")]
+
+    def card(label: str, value: Any) -> str:
+        return f"<div class='card'><strong>{escape(label)}</strong><span class='kpi' style='font-size:20px'>{safe(value)}</span></div>"
+
+    def page_cell(p: str) -> str:
+        return safe((str(p or "")[:80]) or "—")
+
+    def pct(v: Any) -> str:
+        return f"{float(v) * 100:.1f}%" if v is not None else "—"
+
+    def secs(v: Any) -> str:
+        return f"{float(v):.0f}s" if v is not None else "—"
+
+    def weak_pill(_: str) -> str:
+        return "NeedsWork"
+
+    def weak_tag(reason: str) -> str:
+        return {"High traffic, low engagement": "hightraffic", "High views, poor engagement": "highviews",
+                "Weak landing page": "weaklanding"}.get(reason or "", "")
+
+    summary = f"""
+      <p class='muted'><strong>Real GA4 behavior data loaded.</strong> {escape(scope)} over the last 28 days{escape(scope_note)} —
+        metrics are Sessions · Users · Views · Engagement rate · Bounce rate · Average engagement time per session
+        (no conversions or revenue are pulled).</p>
+      <div class='cards'>
+        {card('Total sessions', f'{total_sessions:,}')}
+        {card('Total users', f'{total_users:,}')}
+        {card('Total views', f'{total_views:,}')}
+        {card('Date range', 'Last 28 days')}
+      </div>
+    """
+
+    if weak:
+        wrows = ""
+        for r in weak:
+            reason = str(r.get("weak_page_reason") or "")
+            wrows += (
+                f"<tr class='frow' data-f='{weak_tag(reason)}'>"
+                f"<td>{page_cell(r.get('page_url'))}</td>"
+                f"<td>{safe(int(r.get('sessions') or 0))}</td>"
+                f"<td>{safe(int(r.get('users') or 0))}</td>"
+                f"<td>{safe(int(r.get('views') or 0))}</td>"
+                f"<td>{pct(r.get('engagement_rate'))}</td>"
+                f"<td>{pct(r.get('bounce_rate'))}</td>"
+                f"<td>{secs(r.get('avg_engagement_time'))}</td>"
+                f"<td><span class='pill {weak_pill(reason)}'>{safe(reason)}</span></td>"
+                f"<td>{safe(r.get('what_found'))}</td>"
+                f"<td>{safe(r.get('recommendation'))}</td></tr>"
+            )
+        weak_filters = [("all", "All"), ("hightraffic", "High traffic"), ("highviews", "High views"), ("weaklanding", "Weak landing")]
+        weak_block = f"""
+      <div class='section-header' style='margin:14px 0 6px'><strong style='font-size:15px'>Weak pages</strong>
+        <span class='pill'>{len(weak)} weak · each becomes a task</span></div>
+      {filter_bar('ga4weak', weak_filters)}
+      <table id='ga4weak'><tr><th>Page</th><th>Sessions</th><th>Users</th><th>Views</th><th>Engagement Rate</th>
+        <th>Bounce Rate</th><th>Avg Eng. Time/Session</th><th>Weak Page Reason</th><th>What We Found</th><th>Recommendation</th></tr>{wrows}</table>
+        """
+    else:
+        weak_block = """
+      <div style='background:#fef6e3;border-radius:8px;padding:12px 14px;margin:14px 0'>
+        <p style='margin:0 0 4px'><strong>No weak-behavior pages crossed the minimum thresholds yet.</strong></p>
+        <p class='muted' style='margin:0'>Pages either have healthy engagement or too little traffic to judge, so no
+          tasks were created to avoid noisy recommendations. The pages are listed below as informational only.</p>
+      </div>
+        """
+
+    ga4_main = f"""
+    <div class='section'>
+      <div class='section-header'><h3>GA4 Behavior Insights</h3>
+        <span class='pill Healthy'>Real data · {len(weak)} weak pages</span></div>
+      {summary}
+      {weak_block}
+    </div>
+    """
+
+    ga4_early = ""
+    if early:
+        erows = ""
+        for r in early:
+            erows += (
+                f"<tr class='frow'>"
+                f"<td>{page_cell(r.get('page_url'))}</td>"
+                f"<td>{safe(int(r.get('sessions') or 0))}</td>"
+                f"<td>{safe(int(r.get('users') or 0))}</td>"
+                f"<td>{safe(int(r.get('views') or 0))}</td>"
+                f"<td>{pct(r.get('engagement_rate'))}</td>"
+                f"<td>{pct(r.get('bounce_rate'))}</td>"
+                f"<td>{secs(r.get('avg_engagement_time'))}</td></tr>"
+            )
+        ga4_early = f"""
+    <div class='section'>
+      <div class='section-header'><h3>GA4 — other pages</h3>
+        <span class='pill NotAvailable'>Informational · low confidence · no tasks</span></div>
+      <p class='muted small'>Pages that didn't trigger a weak-behavior signal (most have low traffic, under
+        {ga4_service.MIN_SESSIONS} sessions in the last 28 days). Shown for visibility only — no recurring tasks are
+        created from these, and no conversions/revenue are implied.</p>
+      <table id='ga4early'><tr><th>Page</th><th>Sessions</th><th>Users</th><th>Views</th><th>Engagement Rate</th>
+        <th>Bounce Rate</th><th>Avg Eng. Time/Session</th></tr>{erows}</table>
+    </div>
+    """
+
+    return ga4_main + ga4_early
+
+
 @router.get("/recurring-runs/{rid}", response_class=HTMLResponse)
 def recurring_report(rid: int):
     A = _ui()
@@ -735,6 +982,7 @@ def recurring_report(rid: int):
         rr = _load_recurring(conn, rid)
         baseline_block = _baseline_loaded_block(conn, rr)
         gsc_section = _gsc_section(conn, rr)
+        ga4_section = _ga4_section(conn, rr)
     s = rr["summary"]
 
     def card(label: str, value: Any, cls: str = "") -> str:
@@ -807,11 +1055,7 @@ def recurring_report(rid: int):
         trends_service.fetch_trends_report(niche=rr.get("website_niche")),
         "When connected: rising / stable / declining / seasonal direction for niche and suggested keywords.",
     )
-    ga4_section = _connector_section(
-        "GA4 Behavior Insights",
-        ga4_service.fetch_behavior_report(rr.get("ga4_property")),
-        "When connected: engagement rate, bounce rate, weak pages with SEO traffic but poor behavior.",
-    )
+    # GA4 Behavior (Phase 3) is rendered from stored rows (built above in the DB block).
     blog_section = """
     <div class='section'>
       <div class='section-header'><h3>Blog Opportunities</h3><span class='pill NotAvailable'>Later phase</span></div>

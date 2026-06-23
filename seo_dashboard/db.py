@@ -293,6 +293,8 @@ CREATE TABLE IF NOT EXISTS ga4_behavior_checks (
     recurring_run_id INTEGER NOT NULL,
     page_url TEXT,
     sessions INTEGER,
+    users INTEGER,
+    views INTEGER,
     engagement_rate REAL,
     bounce_rate REAL,
     avg_engagement_time REAL,
@@ -457,6 +459,9 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
         # project identity + lifecycle
         ensure_column(conn, "projects", "canonical_domain", "TEXT")
         ensure_column(conn, "projects", "archived", "INTEGER")
+        # GA4 behavior (Phase 3): users + views on existing databases (additive, safe)
+        ensure_column(conn, "ga4_behavior_checks", "users", "INTEGER")
+        ensure_column(conn, "ga4_behavior_checks", "views", "INTEGER")
 
 
 def ensure_column(conn: DBConn, table: str, column: str, column_type: str) -> None:
