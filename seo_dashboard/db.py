@@ -371,9 +371,9 @@ CREATE TABLE IF NOT EXISTS project_integrations (
     UNIQUE(project_id, integration_type)
 );
 
--- Per-website Google OAuth tokens (Phase 4.1). Refresh token is encrypted (Fernet)
--- inside token_enc; this table is isolated from project_integrations (rendering reads
--- that one). google_email/scopes/expiry are non-secret display/metadata.
+-- Per-website Google OAuth tokens (Phase 4.1). The refresh token is encrypted (Fernet)
+-- inside token_enc and isolated from project_integrations (which rendering reads).
+-- google_email, scopes and expiry are non-secret display/metadata.
 CREATE TABLE IF NOT EXISTS oauth_connections (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id INTEGER NOT NULL,
