@@ -93,5 +93,14 @@ a separate, clearly-labeled source — never invented.
   connections automatically. Report redesigned into tabs (Overview · Recheck · Search Console ·
   GA4 · Trends · Blog · Tasks) with Recheck collapsed (summary + first 20) and a server-side
   paginated `/recurring-runs/{id}/rechecks`.
+- **Phase 4.1** ✅ Google OAuth connectors — "Connect with Google" for GSC/GA4 (web-server
+  flow, `openid email`), pick a real property from the user's account, saved per website.
+  Refresh tokens encrypted at rest (Fernet, `TOKEN_ENCRYPTION_KEY`) in `oauth_connections`;
+  OAuth `state` signed+timed (itsdangerous). Manual entry kept as Advanced fallback;
+  service account stays as fallback/admin. Adapters gained an optional `credentials=` so
+  OAuth creds flow in without changing report logic. Routes: `/projects/{id}/connections/
+  {gsc|ga4}/connect`, `/oauth/google/callback`, `/projects/{id}/connections/{type}/select`.
+  Note: Google shows an "unverified app" warning for these sensitive scopes until the OAuth
+  consent screen is verified (OK for testing, must be documented).
 - **Phase 5** ⏳ Blog Opportunity Check.
 - **Phase 6** ⏳ Scheduling + live re-crawl recheck.

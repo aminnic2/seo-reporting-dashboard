@@ -276,7 +276,7 @@ def _compute_rechecks(
 GSC_STORE_CAP = 300  # max query×page rows stored per recurring run (opportunities first)
 
 
-def _run_gsc_check(conn, recurring_run_id: int, gsc_property: str | None) -> dict[str, Any]:
+def _run_gsc_check(conn, recurring_run_id: int, gsc_property: str | None, project_id: int | None = None) -> dict[str, Any]:
     """Fetch Search Console query data and store it for this recurring run, creating
     recurring tasks ONLY for real opportunities. Idempotent per recurring_run_id
     (delete + reinsert) and fully failure-tolerant: any problem stores nothing and
@@ -291,8 +291,17 @@ def _run_gsc_check(conn, recurring_run_id: int, gsc_property: str | None) -> dic
     except Exception:
         pass
 
+    # OAuth credentials when this website is connected via Google; else None (service account).
+    creds = None
+    if project_id is not None:
+        try:
+            from . import connections as _connections
+            creds = _connections.resolve_credentials(conn, project_id, "gsc")
+        except Exception:
+            creds = None
+
     try:
-        result = search_console_service.fetch_query_report(gsc_property)
+        result = search_console_service.fetch_query_report(gsc_property, credentials=creds)
     except Exception as e:  # adapter already guards; this is belt-and-suspenders
         return {"configured": False, "message": f"Search Console unavailable: {e}", "stored": 0, "tasks": 0}
 
@@ -343,7 +352,7 @@ def _run_gsc_check(conn, recurring_run_id: int, gsc_property: str | None) -> dic
 GA4_STORE_CAP = 300  # max page/landing rows stored per recurring run (weak pages first)
 
 
-def _run_ga4_check(conn, recurring_run_id: int, ga4_property: str | None) -> dict[str, Any]:
+def _run_ga4_check(conn, recurring_run_id: int, ga4_property: str | None, project_id: int | None = None) -> dict[str, Any]:
     """Fetch GA4 behavior data and store it for this recurring run, creating recurring
     tasks ONLY for real weak-behavior pages. Idempotent per recurring_run_id
     (delete + reinsert) and fully failure-tolerant: any problem stores nothing and
@@ -358,8 +367,16 @@ def _run_ga4_check(conn, recurring_run_id: int, ga4_property: str | None) -> dic
     except Exception:
         pass
 
+    creds = None
+    if project_id is not None:
+        try:
+            from . import connections as _connections
+            creds = _connections.resolve_credentials(conn, project_id, "ga4")
+        except Exception:
+            creds = None
+
     try:
-        result = ga4_service.fetch_behavior_report(ga4_property)
+        result = ga4_service.fetch_behavior_report(ga4_property, credentials=creds)
     except Exception as e:  # adapter already guards; belt-and-suspenders
         return {"configured": False, "message": f"GA4 unavailable: {e}", "stored": 0, "tasks": 0}
 
@@ -581,11 +598,11 @@ def recurring_create(
         )
         _compute_rechecks(conn, recurring_run_id, baseline, compare)
         try:
-            _run_gsc_check(conn, recurring_run_id, gsc_property or None)
+            _run_gsc_check(conn, recurring_run_id, gsc_property or None, project_id=project_id)
         except Exception:
             pass  # Search Console must never break recurring-run creation
         try:
-            _run_ga4_check(conn, recurring_run_id, ga4_property or None)
+            _run_ga4_check(conn, recurring_run_id, ga4_property or None, project_id=project_id)
         except Exception:
             pass  # GA4 must never break recurring-run creation
         conn.commit()

@@ -370,6 +370,23 @@ CREATE TABLE IF NOT EXISTS project_integrations (
     FOREIGN KEY(project_id) REFERENCES projects(id),
     UNIQUE(project_id, integration_type)
 );
+
+-- Per-website Google OAuth tokens (Phase 4.1). Refresh token is encrypted (Fernet)
+-- inside token_enc; this table is isolated from project_integrations (rendering reads
+-- that one). google_email/scopes/expiry are non-secret display/metadata.
+CREATE TABLE IF NOT EXISTS oauth_connections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL,
+    integration_type TEXT NOT NULL,
+    google_email TEXT,
+    scopes TEXT,
+    token_expiry TEXT,
+    token_enc TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT,
+    FOREIGN KEY(project_id) REFERENCES projects(id),
+    UNIQUE(project_id, integration_type)
+);
 """
 
 
@@ -480,6 +497,9 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
         # GA4 behavior (Phase 3): users + views on existing databases (additive, safe)
         ensure_column(conn, "ga4_behavior_checks", "users", "INTEGER")
         ensure_column(conn, "ga4_behavior_checks", "views", "INTEGER")
+        # Connections (Phase 4.1): how a connection was made + which Google account
+        ensure_column(conn, "project_integrations", "auth_mode", "TEXT")
+        ensure_column(conn, "project_integrations", "google_email", "TEXT")
 
 
 def ensure_column(conn: DBConn, table: str, column: str, column_type: str) -> None:

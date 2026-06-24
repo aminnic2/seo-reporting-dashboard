@@ -211,7 +211,8 @@ def _parse_response(resp: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def fetch_behavior_report(
-    property_id: str | None, *, days: int = DEFAULT_DAYS, row_limit: int = DEFAULT_ROW_LIMIT, **_: Any
+    property_id: str | None, *, days: int = DEFAULT_DAYS, row_limit: int = DEFAULT_ROW_LIMIT,
+    credentials: Any = None, **_: Any
 ) -> dict[str, Any]:
     """Fetch GA4 behavior rows for the property over the last ``days``.
 
@@ -224,9 +225,13 @@ def fetch_behavior_report(
     if not prop:
         return {"configured": is_configured(), "message": "No GA4 property was set on this recurring run.", **none_result}
 
-    creds, err = _load_credentials()
-    if creds is None:
-        return {"configured": False, "message": err or status_message(), **none_result}
+    # OAuth credentials (Phase 4.1) take precedence; otherwise fall back to the service account.
+    if credentials is not None:
+        creds = credentials
+    else:
+        creds, err = _load_credentials()
+        if creds is None:
+            return {"configured": False, "message": err or status_message(), **none_result}
 
     try:
         from googleapiclient.discovery import build  # lazy import

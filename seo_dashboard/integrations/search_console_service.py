@@ -181,7 +181,8 @@ def analyze_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 # Fetch
 # --------------------------------------------------------------------------- #
 def fetch_query_report(
-    property_url: str | None, *, days: int = DEFAULT_DAYS, row_limit: int = DEFAULT_ROW_LIMIT, **_: Any
+    property_url: str | None, *, days: int = DEFAULT_DAYS, row_limit: int = DEFAULT_ROW_LIMIT,
+    credentials: Any = None, **_: Any
 ) -> dict[str, Any]:
     """Fetch query×page rows from Search Console for the property over the last ``days``.
 
@@ -193,9 +194,13 @@ def fetch_query_report(
     if not prop:
         return {"configured": is_configured(), "message": "No Search Console property was set on this recurring run.", "rows": []}
 
-    creds, err = _load_credentials()
-    if creds is None:
-        return {"configured": False, "message": err or status_message(), "rows": []}
+    # OAuth credentials (Phase 4.1) take precedence; otherwise fall back to the service account.
+    if credentials is not None:
+        creds = credentials
+    else:
+        creds, err = _load_credentials()
+        if creds is None:
+            return {"configured": False, "message": err or status_message(), "rows": []}
 
     try:
         from googleapiclient.discovery import build  # lazy import

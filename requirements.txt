@@ -11,3 +11,6 @@ beautifulsoup4==4.12.3
 # missing lib/creds degrades gracefully to "connector not configured" instead of crashing.
 google-api-python-client==2.149.0
 google-auth==2.35.0
+# Phase 4.1 — encrypt OAuth refresh tokens at rest (Fernet). OAuth uses the existing
+# httpx + google-auth + itsdangerous; only this symmetric-encryption lib is new.
+cryptography==43.0.3
