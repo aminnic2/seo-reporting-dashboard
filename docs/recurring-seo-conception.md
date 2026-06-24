@@ -86,5 +86,12 @@ a separate, clearly-labeled source — never invented.
   sessions/users/views/engagement rate/bounce rate/avg engagement time per session — no
   conversions/revenue. Creds env-only: `GA4_SERVICE_ACCOUNT_FILE` or `GA4_CREDENTIALS_JSON`.
 - **Phase 4** ⏳ Google Trends Check (still stub).
+- **Phase 4** ✅ Website Connections + SaaS report UX — per-website `project_integrations`
+  (gsc/ga4/trends/blog; property ids/settings/status/test results only, no credentials).
+  Connections cards on the project page (Connect/Test/Edit/Disconnect); recurring form drops
+  manual GSC/GA4 fields and shows "Connections used for this run"; recurring runs read saved
+  connections automatically. Report redesigned into tabs (Overview · Recheck · Search Console ·
+  GA4 · Trends · Blog · Tasks) with Recheck collapsed (summary + first 20) and a server-side
+  paginated `/recurring-runs/{id}/rechecks`.
 - **Phase 5** ⏳ Blog Opportunity Check.
 - **Phase 6** ⏳ Scheduling + live re-crawl recheck.

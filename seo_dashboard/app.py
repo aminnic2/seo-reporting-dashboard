@@ -1776,6 +1776,7 @@ def project_detail(project_id: int):
             (project_id,),
         ).fetchall())
         recurring_block = project_recurring_block(conn, project_id)
+        connections_block = project_connections_block(conn, project_id)
 
     def info(label: str, value: Any) -> str:
         return f"<div class='card'><strong>{escape(label)}</strong><span class='kpi' style='font-size:16px'>{safe(value or 'Not set')}</span></div>"
@@ -1848,6 +1849,7 @@ def project_detail(project_id: int):
       {info('Type', project.get('website_type'))}
     </div>
     {latest_summary}
+    {connections_block}
     {recurring_block}
     <details class='tree'>
       <summary>Run history ({len(runs)})</summary>
@@ -2640,5 +2642,7 @@ def task_board(run_id: int):
 # Mounted last, after all shared helpers above are defined, so recurring.py can
 # import them lazily at request time without any circular-import issue.
 from .recurring import router as recurring_router, project_recurring_block  # noqa: E402
+from .connections import router as connections_router, project_connections_block  # noqa: E402
 
 app.include_router(recurring_router)
+app.include_router(connections_router)

@@ -352,6 +352,24 @@ CREATE TABLE IF NOT EXISTS recurring_report_summary (
     executive_summary TEXT,
     FOREIGN KEY(recurring_run_id) REFERENCES recurring_runs(id)
 );
+
+-- Website-level integrations/connections (Phase 4). One row per (project, type).
+-- Stores ONLY property ids/settings/status/test results — never any credentials.
+CREATE TABLE IF NOT EXISTS project_integrations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL,
+    integration_type TEXT NOT NULL,
+    status TEXT,
+    property_value TEXT,
+    settings_json TEXT,
+    last_tested_at TEXT,
+    last_test_status TEXT,
+    last_test_message TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT,
+    FOREIGN KEY(project_id) REFERENCES projects(id),
+    UNIQUE(project_id, integration_type)
+);
 """
 
 

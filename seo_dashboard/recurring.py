@@ -436,13 +436,16 @@ def recurring_new_form(project_id: int, error: str = ""):
             raise HTTPException(status_code=404, detail="Project not found")
         runs = _project_runs(conn, project_id)
         settings = _latest_run_settings(conn, project_id)
+        from . import connections as _connections
+        integrations = _connections.get_all_integrations(conn, project_id)
     return A.html_page(
         f"Recurring SEO · {A.site_name(project['domain'])}",
-        _form_body(project, runs, settings, error),
+        _form_body(project, runs, settings, error, integrations),
     )
 
 
-def _form_body(project: dict[str, Any], runs: list[dict[str, Any]], settings: dict[str, Any], error: str) -> str:
+def _form_body(project: dict[str, Any], runs: list[dict[str, Any]], settings: dict[str, Any],
+               error: str, integrations: dict[str, Any]) -> str:
     A = _ui()
     safe, site_name = A.safe, A.site_name
     pid = int(project["id"])
@@ -454,6 +457,8 @@ def _form_body(project: dict[str, Any], runs: list[dict[str, Any]], settings: di
     kw_suggest = escape(", ".join(settings.get("keyword_suggestions") or []))
     niche = escape(str(project.get("website_niche") or settings.get("website_niche") or ""))
     description = escape(str(project.get("description") or settings.get("description") or ""))
+    from . import connections as _connections
+    conn_summary = _connections.summary_for_form(integrations, pid)
 
     if runs:
         opts = "".join(
@@ -480,35 +485,34 @@ def _form_body(project: dict[str, Any], runs: list[dict[str, Any]], settings: di
       <a class='btn secondary' href='/projects/{pid}'>Cancel</a></div>
     <p class='muted'>Website: <strong>{safe(site_name(project['domain']))}</strong> · reuses this existing project.</p>
     {err}
+    {conn_summary}
     <form method='post' action='/projects/{pid}/recurring/new' class='section' style='max-width:760px'>
       <div class='grid2'>
-        <label class='fld'><span>Website Niche</span><input name='website_niche' value='{niche}'></label>
         <label class='fld'><span>Run type</span>
           <select name='run_type'>
             <option value='manual'>Manual run (now)</option>
             <option value='scheduled'>Scheduled recurring (planned — not executed yet)</option>
           </select></label>
-      </div>
-      <label class='fld'><span>Description</span><input name='description' value='{description}'></label>
-      <div class='grid2'>
-        <label class='fld'><span>Competitor suggestions (comma separated)</span><input name='competitor_suggestions' value='{competitors}'></label>
-        <label class='fld'><span>Keyword suggestions (comma separated)</span><input name='keyword_suggestions' value='{kw_suggest}'></label>
-      </div>
-      <div class='grid2'>
-        <label class='fld'><span>Search Console property (optional)</span><input name='gsc_property' placeholder='sc-domain:example.com'></label>
-        <label class='fld'><span>GA4 property (optional)</span><input name='ga4_property' placeholder='properties/123456789'></label>
-      </div>
-      <div class='grid2'>
         <label class='fld'><span>Schedule frequency (planned)</span>
           <select name='schedule_frequency'>
             <option value='weekly'>Weekly</option>
             <option value='monthly' selected>Monthly</option>
             <option value='custom'>Custom (later)</option>
           </select></label>
-        <label class='fld'><span>&nbsp;</span><span class='muted small'>Scheduling is stored only for now — runs are manual in this phase.</span></label>
       </div>
       {baseline_field}
       <label class='fld'><span>Optional notes</span><textarea name='notes' rows='3'></textarea></label>
+      <details class='tree' style='margin-top:6px'>
+        <summary>Advanced context (optional — prefilled from the website profile)</summary>
+        <div class='grid2' style='margin-top:8px'>
+          <label class='fld'><span>Website Niche</span><input name='website_niche' value='{niche}'></label>
+          <label class='fld'><span>Description</span><input name='description' value='{description}'></label>
+        </div>
+        <div class='grid2'>
+          <label class='fld'><span>Competitor suggestions (comma separated)</span><input name='competitor_suggestions' value='{competitors}'></label>
+          <label class='fld'><span>Keyword suggestions (comma separated)</span><input name='keyword_suggestions' value='{kw_suggest}'></label>
+        </div>
+      </details>
       {submit}
     </form>
     """
@@ -523,8 +527,6 @@ def recurring_create(
     description: str = Form(""),
     competitor_suggestions: str = Form(""),
     keyword_suggestions: str = Form(""),
-    gsc_property: str = Form(""),
-    ga4_property: str = Form(""),
     run_type: str = Form("manual"),
     schedule_frequency: str = Form("monthly"),
     notes: str = Form(""),
@@ -547,6 +549,11 @@ def recurring_create(
             raise HTTPException(status_code=400, detail="Selected audit does not belong to this website.")
 
         compare = _latest_run_id(conn, project_id)
+        # Phase 4: use the website's saved connections — no manual property typing.
+        from . import connections as _connections
+        ints = _connections.get_all_integrations(conn, project_id)
+        gsc_property = (ints.get("gsc") or {}).get("property_value") or None
+        ga4_property = (ints.get("ga4") or {}).get("property_value") or None
         user = getattr(request.state, "user", None)
         owner_id = int(user["id"]) if user else None
         settings = {
@@ -1026,20 +1033,37 @@ def recurring_report(rid: int):
             f"<td>{safe(r.get('next_action'))}</td></tr>"
         )
 
-    recheck_rows = "".join(recheck_row(r) for r in rr["rechecks"])
-    if recheck_rows:
+    # Collapsed by default: show only summary + first 20 rows; full list is paginated
+    # server-side at /recurring-runs/{rid}/rechecks so 1000+ rows never render here.
+    total_issues = s.get("total_issues") or len(rr["rechecks"])
+    if rr["rechecks"]:
+        first20 = "".join(recheck_row(r) for r in rr["rechecks"][:20])
         recheck_filters = [
             ("all", "All"), ("fixed", "Fixed"), ("improved", "Improved"),
             ("stillopen", "Still Open"), ("declined", "Declined"), ("notrechecked", "Not Rechecked"),
         ]
+        more = (f"Showing first 20 of {total_issues}. "
+                f"<a href='/recurring-runs/{rid}/rechecks'>View all {total_issues} issues →</a>"
+                if total_issues > 20 else f"Showing all {total_issues}.")
         recheck_section = f"""
         <div class='section'>
           <div class='section-header'><h3>Recheck Existing Issues</h3>
-            <span class='pill'>{len(rr['rechecks'])} issues</span></div>
-          {filter_bar('recheck', recheck_filters)}
-          <table id='recheck'><tr><th>Issue</th><th>Page URL</th><th>Previous Status</th><th>Current Status</th>
-            <th>Result</th><th>What We Found</th><th>Recommendation</th><th>Priority</th><th>Done?</th><th>Next Action</th></tr>
-            {recheck_rows}</table>
+            <span class='pill'>{total_issues} issues</span></div>
+          <div class='cards'>
+            {card('Fixed', s.get('fixed_count') or 0)}
+            {card('Improved', s.get('improved_count') or 0)}
+            {card('Still open', (s.get('still_open_count') or 0) + (s.get('declined_count') or 0))}
+            {card('Not rechecked', s.get('not_rechecked_count') or 0)}
+            {card('Total issues', total_issues)}
+          </div>
+          <details class='tree' style='margin-top:10px'>
+            <summary>View details</summary>
+            <p class='muted small' style='margin:8px 0'>{more}</p>
+            {filter_bar('recheck', recheck_filters)}
+            <table id='recheck'><tr><th>Issue</th><th>Page URL</th><th>Previous Status</th><th>Current Status</th>
+              <th>Result</th><th>What We Found</th><th>Recommendation</th><th>Priority</th><th>Done?</th><th>Next Action</th></tr>
+              {first20}</table>
+          </details>
         </div>
         """
     else:
@@ -1092,6 +1116,56 @@ def recurring_report(rid: int):
         + "</ul></div>"
     )
 
+    # SaaS-style tabbed layout: each section is its own tab so GSC/GA4/Trends/Blog are
+    # always one click away, never behind 1000+ recheck rows. JS/CSS are scoped to this
+    # report body so other pages are unaffected.
+    tabs = [
+        ("overview", "Overview", exec_summary + baseline_block + next_section),
+        ("recheck", "Recheck Existing Issues", recheck_section),
+        ("gsc", "Search Console", gsc_section),
+        ("ga4", "GA4 Behavior", ga4_section),
+        ("trends", "Trends", trends_section),
+        ("blog", "Blog Opportunities", blog_section),
+        ("tasks", "Tasks", tasks_section),
+    ]
+    nav_btns = "".join(
+        "<button class='tabbtn{a}' data-tabbtn='{k}' onclick=\"showReportTab('{k}')\">{lbl}</button>".format(
+            a=(" active" if i == 0 else ""), k=k, lbl=escape(lbl))
+        for i, (k, lbl, _) in enumerate(tabs)
+    )
+    panels = "".join(
+        "<div data-tabpanel='{k}'{style}>{content}</div>".format(
+            k=k, style=("" if i == 0 else " style='display:none'"), content=content)
+        for i, (k, _lbl, content) in enumerate(tabs)
+    )
+    tab_css = """
+    <style>
+    .tabnav{position:sticky;top:0;z-index:5;background:#eef1f6;display:flex;flex-wrap:wrap;gap:6px;padding:10px 0;margin:0 0 14px;border-bottom:1px solid #d9deea}
+    .tabbtn{padding:8px 14px;border:1px solid #d4d9e2;background:#fff;border-radius:8px;cursor:pointer;font-size:13px;font-weight:600;color:#3a4253}
+    .tabbtn:hover{background:#f3f5f9}
+    .tabbtn.active{background:#0b57d0;color:#fff;border-color:#0b57d0}
+    </style>
+    """
+    tab_js = """
+    <script>
+    (function(){
+      function show(name){
+        var ps=document.querySelectorAll('[data-tabpanel]');
+        for(var i=0;i<ps.length;i++){ps[i].style.display=(ps[i].getAttribute('data-tabpanel')===name)?'':'none';}
+        var bs=document.querySelectorAll('[data-tabbtn]');
+        for(var j=0;j<bs.length;j++){bs[j].className='tabbtn'+(bs[j].getAttribute('data-tabbtn')===name?' active':'');}
+        if(history.replaceState){history.replaceState(null,'','#tab-'+name);}
+      }
+      window.showReportTab=show;
+      document.addEventListener('DOMContentLoaded',function(){
+        var h=(location.hash||'').replace('#tab-','');
+        var names=[];var ps=document.querySelectorAll('[data-tabpanel]');
+        for(var i=0;i<ps.length;i++){names.push(ps[i].getAttribute('data-tabpanel'));}
+        show(names.indexOf(h)>=0?h:(names[0]||'overview'));
+      });
+    })();
+    </script>
+    """
     body = f"""
     <div class='report-head'>
       <h1 class='report-title'>Final Recurring SEO Report · {safe(site_name(rr['domain']))}</h1>
@@ -1099,17 +1173,80 @@ def recurring_report(rid: int):
         {safe(rr.get('created_at'))} · run type: {safe(rr.get('run_type'))} ·
         schedule: {safe(rr.get('schedule_frequency'))}</p>
     </div>
-    {exec_summary}
-    {baseline_block}
-    {recheck_section}
-    {gsc_section}
-    {trends_section}
-    {ga4_section}
-    {blog_section}
-    {tasks_section}
-    {next_section}
+    {tab_css}
+    <div class='tabnav'>{nav_btns}</div>
+    {panels}
+    {tab_js}
     """
     return A.html_page(f"Recurring SEO Report · {site_name(rr['domain'])}", body)
+
+
+@router.get("/recurring-runs/{rid}/rechecks", response_class=HTMLResponse)
+def recurring_rechecks(rid: int, status: str = "", offset: int = 0):
+    """Server-side paginated + filterable full recheck list (avoids rendering 1000+ rows
+    inside the report)."""
+    A = _ui()
+    safe, check_label, site_name = A.safe, A.check_label, A.site_name
+    page_size = 50
+    offset = max(0, int(offset))
+    status_map = {"fixed": "Fixed", "improved": "Improved", "stillopen": "Still Open",
+                  "declined": "Declined", "notrechecked": "Not Rechecked"}
+    result_filter = status_map.get(status.lower()) if status else None
+
+    with connect(DB_PATH) as conn:
+        rr = row_to_dict(conn.execute(
+            "SELECT rr.id, rr.project_id AS pid, p.domain FROM recurring_runs rr "
+            "JOIN projects p ON p.id = rr.project_id WHERE rr.id = ?", (rid,),
+        ).fetchone())
+        if not rr:
+            raise HTTPException(status_code=404, detail="Recurring run not found")
+        where = "recurring_run_id = ?"
+        params: list[Any] = [rid]
+        if result_filter:
+            where += " AND result = ?"
+            params.append(result_filter)
+        total = (row_to_dict(conn.execute(
+            f"SELECT COUNT(*) AS c FROM recurring_issue_rechecks WHERE {where}", params
+        ).fetchone()) or {}).get("c") or 0
+        rows = rows_to_dicts(conn.execute(
+            f"SELECT * FROM recurring_issue_rechecks WHERE {where} ORDER BY id LIMIT ? OFFSET ?",
+            params + [page_size, offset],
+        ).fetchall())
+
+    def row_html(r: dict[str, Any]) -> str:
+        page = r.get("page_url")
+        page_cell = (f"<a href='{escape(str(page))}' target='_blank' rel='noopener'>{safe((urlparse(str(page)).path or '/')[:60])}</a>"
+                     if page else "—")
+        return (f"<tr><td>{check_label(r.get('check_type'))}</td><td>{page_cell}</td>"
+                f"<td>{safe(r.get('previous_status'))}</td><td>{safe(r.get('current_status'))}</td>"
+                f"<td><span class='pill {_result_pill(str(r.get('result') or ''))}'>{safe(r.get('result'))}</span></td>"
+                f"<td>{safe(r.get('what_found'))}</td><td>{safe(r.get('recommendation'))}</td>"
+                f"<td>{safe(r.get('priority'))}</td><td>{safe(r.get('done'))}</td><td>{safe(r.get('next_action'))}</td></tr>")
+
+    body_rows = "".join(row_html(r) for r in rows) or "<tr><td colspan='10' class='muted'>No issues match this filter.</td></tr>"
+
+    def flink(token: str, label: str) -> str:
+        active = "background:#0b57d0;color:#fff;border-color:#0b57d0;" if (status.lower() == token or (token == "" and not status)) else ""
+        return f"<a class='btn small secondary' style='{active}' href='/recurring-runs/{rid}/rechecks?status={token}'>{escape(label)}</a>"
+
+    filt = " ".join(flink(t, l) for t, l in [("", "All"), ("fixed", "Fixed"), ("improved", "Improved"),
+                                             ("stillopen", "Still Open"), ("declined", "Declined"), ("notrechecked", "Not Rechecked")])
+    start = offset + 1 if rows else 0
+    end = offset + len(rows)
+    prev_link = (f"<a class='btn small secondary' href='/recurring-runs/{rid}/rechecks?status={status}&offset={max(0, offset - page_size)}'>← Prev</a>"
+                 if offset > 0 else "")
+    next_link = (f"<a class='btn small secondary' href='/recurring-runs/{rid}/rechecks?status={status}&offset={offset + page_size}'>Next →</a>"
+                 if end < total else "")
+    body = f"""
+    <div class='page-head'><h1>Recheck Existing Issues</h1>
+      <a class='btn secondary' href='/recurring-runs/{rid}'>← Back to report</a></div>
+    <p class='muted'>{safe(site_name(rr['domain']))} · {total} issues{(' · ' + escape(result_filter)) if result_filter else ''}</p>
+    <div class='fbar'>{filt}</div>
+    <table><tr><th>Issue</th><th>Page URL</th><th>Previous Status</th><th>Current Status</th><th>Result</th>
+      <th>What We Found</th><th>Recommendation</th><th>Priority</th><th>Done?</th><th>Next Action</th></tr>{body_rows}</table>
+    <p class='muted small' style='margin-top:10px'>Showing {start}–{end} of {total}. {prev_link} {next_link}</p>
+    """
+    return A.html_page(f"Rechecks · {site_name(rr['domain'])}", body)
 
 
 @router.get("/recurring-runs/{rid}/tasks", response_class=HTMLResponse)
