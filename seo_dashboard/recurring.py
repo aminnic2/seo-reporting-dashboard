@@ -467,15 +467,16 @@ def _run_blog_check(conn, recurring_run_id: int, project_id: int, baseline_run_i
             INSERT INTO blog_opportunities (
                 recurring_run_id, blog_topic, target_keyword, source_of_opportunity, search_demand_evidence,
                 suggested_title, suggested_outline, internal_links_to_add, suggested_anchor_text,
-                external_link_suggestions, priority, what_found, recommendation, suggested_url, done, next_action
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                external_link_suggestions, priority, what_found, recommendation, suggested_url, done,
+                next_action, target_page
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 recurring_run_id, c.get("blog_topic"), c.get("target_keyword"), c.get("source"),
                 c.get("search_demand_evidence"), c.get("suggested_title"), c.get("suggested_outline"),
                 c.get("internal_links_to_add"), c.get("suggested_anchor_text"), c.get("external_link_suggestions"),
                 c.get("priority"), c.get("search_demand_evidence"), c.get("recommendation"),
-                c.get("suggested_url"), c.get("done") or "No", c.get("next_action"),
+                c.get("suggested_url"), c.get("done") or "No", c.get("next_action"), c.get("target_page"),
             ),
         )
         stored += 1
@@ -754,6 +755,20 @@ def _connector_section(title: str, fetch_result: dict[str, Any], future_note: st
       <p class='muted'>{safe(fetch_result.get('message'))}</p>
     </div>
     """
+
+
+def _count_opportunities(conn, rid: int) -> dict[str, int]:
+    """Combined opportunity count for the Overview card: GSC opportunities + GA4 weak pages
+    + Blog opportunities stored for this run. Defensive (0 on any missing table)."""
+    def cnt(sql: str) -> int:
+        try:
+            return (row_to_dict(conn.execute(sql, (rid,)).fetchone()) or {}).get("c") or 0
+        except Exception:
+            return 0
+    g = cnt("SELECT COUNT(*) AS c FROM gsc_query_checks WHERE recurring_run_id=? AND opportunity_type IS NOT NULL AND opportunity_type<>''")
+    a = cnt("SELECT COUNT(*) AS c FROM ga4_behavior_checks WHERE recurring_run_id=? AND weak_page_reason IS NOT NULL AND weak_page_reason<>''")
+    b = cnt("SELECT COUNT(*) AS c FROM blog_opportunities WHERE recurring_run_id=?")
+    return {"gsc": g, "ga4": a, "blog": b, "total": g + a + b}
 
 
 def _auth_badge(rr: dict[str, Any], key: str) -> str:
@@ -1086,10 +1101,11 @@ def _ga4_section(conn, rr: dict[str, Any]) -> str:
 
 
 def _blog_section(conn, rr: dict[str, Any]) -> str:
-    """Render Blog Opportunities from the rows stored for this run (Phase 5). Honest empty
-    states; never recomputes or calls any API at render time."""
+    """Render Blog Opportunities as readable cards/accordions from the rows stored for this
+    run (Phase 5.1). Honest empty states; never recomputes or calls any API at render time.
+    Proposed URLs are shown as labels (not live links); existing pages stay clickable."""
     A = _ui()
-    safe, filter_bar = A.safe, A.filter_bar
+    safe = A.safe
     rid = int(rr["id"])
     rows = rows_to_dicts(conn.execute(
         "SELECT * FROM blog_opportunities WHERE recurring_run_id = ? "
@@ -1108,11 +1124,8 @@ def _blog_section(conn, rr: dict[str, Any]) -> str:
         </div>
         """
 
-    def src_tags(s: str) -> str:
-        s = str(s or "")
-        if s == "Mixed":
-            return "mixed gsc ga4 audit"
-        return {"GSC": "gsc", "GA4": "ga4", "Audit": "audit"}.get(s, "other")
+    def src_token(s: str) -> str:
+        return {"GSC": "gsc", "GA4": "ga4", "Audit": "audit", "Mixed": "mixed"}.get(str(s or ""), "other")
 
     def pri_pill(p: str) -> str:
         return {"High": "Critical", "Medium": "NeedsWork", "Low": "Healthy"}.get(str(p or ""), "NotAvailable")
@@ -1120,35 +1133,72 @@ def _blog_section(conn, rr: dict[str, Any]) -> str:
     def card(label: str, value: Any) -> str:
         return f"<div class='card'><strong>{escape(label)}</strong><span class='kpi'>{safe(value)}</span></div>"
 
+    def trunc(t: Any, n: int) -> str:
+        t = str(t or "")
+        return safe(t[:n] + ("…" if len(t) > n else ""))
+
     total = len(rows)
     high = sum(1 for r in rows if r.get("priority") == "High")
     gsc_b = sum(1 for r in rows if str(r.get("source_of_opportunity")) in ("GSC", "Mixed"))
     ga4_b = sum(1 for r in rows if str(r.get("source_of_opportunity")) in ("GA4", "Mixed"))
     audit_b = sum(1 for r in rows if str(r.get("source_of_opportunity")) in ("Audit", "Mixed"))
 
-    trows = ""
+    cards_html = ""
     for r in rows:
         pr = str(r.get("priority") or "")
         src = str(r.get("source_of_opportunity") or "")
-        url = str(r.get("suggested_url") or "")
-        url_cell = (f"<a href='{escape(url)}' target='_blank' rel='noopener'>{safe(url[:50])}</a>"
-                    if url.startswith("http") else safe(url or "—"))
+        proposed = str(r.get("suggested_url") or "")
+        existing = str(r.get("target_page") or "")
+        existing_cell = (f"<a href='{escape(existing)}' target='_blank' rel='noopener'>{safe(urlparse(existing).path or '/')}</a>"
+                         if existing.startswith("http") else "<span class='muted'>—</span>")
         brief_html = safe(r.get("suggested_outline") or "").replace("\n", "<br>")
-        trows += (
-            f"<tr class='frow' data-f='{str(pr).lower()} {src_tags(src)}'>"
-            f"<td>{safe(r.get('blog_topic'))}</td>"
-            f"<td>{safe(r.get('target_keyword'))}</td>"
-            f"<td>{safe(src)}</td>"
-            f"<td class='small'>{safe(r.get('search_demand_evidence'))}</td>"
-            f"<td>{url_cell}</td>"
-            f"<td class='small'>{safe(r.get('internal_links_to_add'))}<br><span class='muted'>Anchor: {safe(r.get('suggested_anchor_text'))}</span></td>"
-            f"<td><span class='pill {pri_pill(pr)}'>{safe(pr)}</span></td>"
-            f"<td class='small'>{brief_html}</td>"
-            f"<td class='small'>{safe(r.get('next_action'))}<br><span class='muted'>{safe(r.get('recommendation'))}</span></td></tr>"
-        )
+        cards_html += f"""
+      <div class='bcard frow' data-f='{str(pr).lower()} {src_token(src)}'>
+        <div class='bcard-head'>
+          <span class='pill {pri_pill(pr)}'>{safe(pr)}</span>
+          <span class='pill'>{safe(src)}</span>
+          <strong class='bcard-topic'>{safe(r.get('blog_topic'))}</strong>
+        </div>
+        <div class='bcard-sub'><span class='muted'>Target:</span> {safe(r.get('target_keyword'))}
+          &nbsp;·&nbsp; <span class='muted'>Proposed URL:</span> <code>{safe(proposed)}</code></div>
+        <p class='bcard-ev'>{trunc(r.get('search_demand_evidence'), 180)}</p>
+        <p class='bcard-next'><span class='muted'>Next:</span> {trunc(r.get('next_action'), 130)}</p>
+        <details>
+          <summary>Show details / brief</summary>
+          <div class='bdl'><strong>Why this opportunity:</strong> {safe(r.get('recommendation'))}</div>
+          <div class='bdl'><strong>Full supporting evidence:</strong> {safe(r.get('search_demand_evidence'))}</div>
+          <div class='bdl'><strong>Existing page:</strong> {existing_cell}
+            &nbsp;&nbsp;<strong>Proposed URL:</strong> <code>{safe(proposed)}</code>
+            <span class='muted small'>(proposed — not a live page)</span></div>
+          <div class='bdl'><strong>Internal links to add:</strong> {safe(r.get('internal_links_to_add'))}</div>
+          <div class='bdl'><strong>Suggested anchor text:</strong> {safe(r.get('suggested_anchor_text'))}</div>
+          <div class='bdl'><strong>Content brief / outline:</strong></div>
+          <div class='bbrief'>{brief_html}</div>
+          <div class='bdl'><strong>Detailed next action:</strong> {safe(r.get('next_action'))}</div>
+        </details>
+      </div>"""
 
-    filters = [("all", "All"), ("high", "High"), ("medium", "Medium"), ("low", "Low"),
-               ("gsc", "GSC"), ("ga4", "GA4"), ("audit", "Audit")]
+    chips = [("all", "All"), ("high", "High"), ("medium", "Medium"), ("low", "Low"),
+             ("gsc", "GSC"), ("ga4", "GA4"), ("audit", "Audit"), ("mixed", "Mixed")]
+    fbar = "".join(
+        f"<button class='{'active' if v == 'all' else ''}' data-v='{v}' onclick=\"blogFilter(this,'{v}')\">{escape(l)}</button>"
+        for v, l in chips
+    )
+    style = """
+    <style>
+    .bcard{border:1px solid #e6e9ef;border-radius:12px;padding:14px 16px;margin:12px 0;background:#fff;box-shadow:0 1px 3px rgba(16,24,40,.06)}
+    .bcard-head{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:4px}
+    .bcard-topic{font-size:15px}
+    .bcard-sub{font-size:13px;color:#3a4253;margin:2px 0 8px}
+    .bcard-ev{margin:0 0 6px;font-size:14px}
+    .bcard-next{margin:0;font-size:13px;color:#3a4253}
+    .bcard details{margin-top:10px}
+    .bcard summary{cursor:pointer;font-weight:600;color:#0b57d0;font-size:13px}
+    .bcard .bdl{margin:8px 0;font-size:13px}
+    .bcard .bbrief{white-space:pre-wrap;background:#f7f9fc;border-radius:8px;padding:10px 12px;font-size:13px;margin:6px 0}
+    .bcard code{background:#eef1f6;padding:1px 6px;border-radius:4px;font-size:12px}
+    </style>
+    """
     return f"""
     <div class='section'>
       <div class='section-header'><h3>Blog Opportunities</h3>
@@ -1162,9 +1212,9 @@ def _blog_section(conn, rr: dict[str, Any]) -> str:
         {card('GA4-based', ga4_b)}
         {card('Audit-based', audit_b)}
       </div>
-      {filter_bar('blogtbl', filters)}
-      <table id='blogtbl'><tr><th>Blog Topic</th><th>Target Keyword</th><th>Source</th><th>Supporting Evidence</th>
-        <th>Suggested URL</th><th>Internal Links / Anchor</th><th>Priority</th><th>Content Brief</th><th>Next Action</th></tr>{trows}</table>
+      <div class='fbar' id='blogfbar'>{fbar}</div>
+      {style}
+      {cards_html}
     </div>
     """
 
@@ -1181,6 +1231,7 @@ def recurring_report(rid: int):
         gsc_section = _gsc_section(conn, rr)
         ga4_section = _ga4_section(conn, rr)
         blog_section = _blog_section(conn, rr)
+        combined_opps = _count_opportunities(conn, rid)
     s = rr["summary"]
 
     def card(label: str, value: Any, cls: str = "") -> str:
@@ -1196,8 +1247,9 @@ def recurring_report(rid: int):
         {card('Improved', s.get('improved_count') or 0)}
         {card('Still open', (s.get('still_open_count') or 0) + (s.get('declined_count') or 0))}
         {card('Not rechecked', s.get('not_rechecked_count') or 0)}
-        {card('New opportunities', s.get('new_opportunities') or 0)}
+        {card('Opportunities found', combined_opps['total'])}
       </div>
+      <p class='muted small'>Opportunities found = {combined_opps['gsc']} Search Console + {combined_opps['ga4']} GA4 weak page(s) + {combined_opps['blog']} blog idea(s).</p>
       <p>{safe(s.get('executive_summary'))}</p>
     </div>
     """
@@ -1372,6 +1424,15 @@ def recurring_report(rid: int):
         for(var i=0;i<rows.length;i++){rows[i].style.display=hidden?'':'none';}
         if(!btn.getAttribute('data-label')) btn.setAttribute('data-label', btn.textContent);
         btn.textContent=hidden?'Collapse':btn.getAttribute('data-label');
+      };
+      window.blogFilter=function(btn,val){
+        var cards=document.querySelectorAll('.bcard');
+        for(var i=0;i<cards.length;i++){
+          var f=' '+(cards[i].getAttribute('data-f')||'')+' ';
+          cards[i].style.display=(val==='all'||f.indexOf(' '+val+' ')>=0)?'':'none';
+        }
+        var bar=document.getElementById('blogfbar');
+        if(bar){var bs=bar.querySelectorAll('button');for(var j=0;j<bs.length;j++){bs[j].className=(bs[j].getAttribute('data-v')===val)?'active':'';}}
       };
       document.addEventListener('DOMContentLoaded',function(){
         var h=(location.hash||'').replace('#tab-','');

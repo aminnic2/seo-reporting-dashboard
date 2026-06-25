@@ -504,6 +504,8 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
         ensure_column(conn, "blog_opportunities", "suggested_url", "TEXT")
         ensure_column(conn, "blog_opportunities", "done", "TEXT")
         ensure_column(conn, "blog_opportunities", "next_action", "TEXT")
+        # Phase 5.1: existing target page (clickable) vs proposed URL (suggested_url, not a live page)
+        ensure_column(conn, "blog_opportunities", "target_page", "TEXT")
 
 
 def ensure_column(conn: DBConn, table: str, column: str, column_type: str) -> None:
