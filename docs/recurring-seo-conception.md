@@ -102,5 +102,14 @@ a separate, clearly-labeled source — never invented.
   {gsc|ga4}/connect`, `/oauth/google/callback`, `/projects/{id}/connections/{type}/select`.
   Note: Google shows an "unverified app" warning for these sensitive scopes until the OAuth
   consent screen is verified (OK for testing, must be documented).
-- **Phase 5** ⏳ Blog Opportunity Check.
+- **Phase 5** ✅ Blog Opportunities + report UX polish — `blog_engine.py` generates data-backed
+  opportunities from stored GSC query checks + GA4 behavior + baseline audit pages/tasks +
+  internal-link evidence (5 types: striking-distance, low-CTR, cannibalization, GA4 weak page,
+  audit content). Deterministic scoring → High/Medium/Low, deduped, capped 30, idempotent;
+  `category='Blog'` tasks for High/Medium only. Blog Opportunities tab (cards/filters/table +
+  honest empty states). UX: Overview shows one "no newer audit" message + CTA (no repeated
+  bullets) and dedupes next-actions; GSC Early Signals + GA4 Other Pages capped at 20 with
+  Show all/Collapse; GSC/GA4 source badge ("Connected via Google OAuth" vs "Service account /
+  manual fallback", from `recurring_runs.settings_json` metadata). **Google Trends intentionally
+  excluded** — Trends tab is a "Later phase" placeholder.
 - **Phase 6** ⏳ Scheduling + live re-crawl recheck.

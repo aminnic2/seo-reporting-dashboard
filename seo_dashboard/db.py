@@ -500,6 +500,10 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
         # Connections (Phase 4.1): how a connection was made + which Google account
         ensure_column(conn, "project_integrations", "auth_mode", "TEXT")
         ensure_column(conn, "project_integrations", "google_email", "TEXT")
+        # Blog Opportunities (Phase 5): additive output columns
+        ensure_column(conn, "blog_opportunities", "suggested_url", "TEXT")
+        ensure_column(conn, "blog_opportunities", "done", "TEXT")
+        ensure_column(conn, "blog_opportunities", "next_action", "TEXT")
 
 
 def ensure_column(conn: DBConn, table: str, column: str, column_type: str) -> None:

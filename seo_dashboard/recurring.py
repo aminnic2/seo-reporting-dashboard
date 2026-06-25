@@ -442,6 +442,62 @@ def _run_ga4_check(conn, recurring_run_id: int, ga4_property: str | None, projec
 
 
 # --------------------------------------------------------------------------- #
+# Blog Opportunities (Phase 5) — generate from stored GSC/GA4/audit evidence
+# --------------------------------------------------------------------------- #
+def _run_blog_check(conn, recurring_run_id: int, project_id: int, baseline_run_id: int | None) -> dict[str, Any]:
+    """Generate + store blog opportunities for this run from already-stored evidence, and
+    create 'Blog' recurring tasks ONLY for real opportunities. Idempotent per
+    recurring_run_id; fully failure-tolerant (stores nothing on error)."""
+    try:
+        conn.execute("DELETE FROM blog_opportunities WHERE recurring_run_id = ?", (recurring_run_id,))
+        conn.execute("DELETE FROM recurring_tasks WHERE recurring_run_id = ? AND category = ?", (recurring_run_id, "Blog"))
+    except Exception:
+        pass
+
+    try:
+        from . import blog_engine
+        cands = blog_engine.generate(conn, recurring_run_id, project_id, baseline_run_id)
+    except Exception as e:
+        return {"configured": False, "message": f"Blog engine unavailable: {e}", "stored": 0, "tasks": 0}
+
+    stored = tasks = 0
+    for c in cands:
+        conn.execute(
+            """
+            INSERT INTO blog_opportunities (
+                recurring_run_id, blog_topic, target_keyword, source_of_opportunity, search_demand_evidence,
+                suggested_title, suggested_outline, internal_links_to_add, suggested_anchor_text,
+                external_link_suggestions, priority, what_found, recommendation, suggested_url, done, next_action
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                recurring_run_id, c.get("blog_topic"), c.get("target_keyword"), c.get("source"),
+                c.get("search_demand_evidence"), c.get("suggested_title"), c.get("suggested_outline"),
+                c.get("internal_links_to_add"), c.get("suggested_anchor_text"), c.get("external_link_suggestions"),
+                c.get("priority"), c.get("search_demand_evidence"), c.get("recommendation"),
+                c.get("suggested_url"), c.get("done") or "No", c.get("next_action"),
+            ),
+        )
+        stored += 1
+        # Only High/Medium opportunities become tasks (keep the board focused on real action).
+        if str(c.get("priority")) in ("High", "Medium"):
+            conn.execute(
+                """
+                INSERT INTO recurring_tasks (
+                    recurring_run_id, task, category, page_url, priority, what_found, recommendation,
+                    status, recheck_needed
+                ) VALUES (?, ?, 'Blog', ?, ?, ?, ?, 'Open', 'No')
+                """,
+                (
+                    recurring_run_id, f"Blog: {c.get('blog_topic')}", c.get("suggested_url") or c.get("target_page"),
+                    c.get("priority"), c.get("search_demand_evidence"), c.get("recommendation"),
+                ),
+            )
+            tasks += 1
+    return {"configured": True, "message": f"{stored} blog opportunities", "stored": stored, "tasks": tasks}
+
+
+# --------------------------------------------------------------------------- #
 # Routes — form
 # --------------------------------------------------------------------------- #
 @router.get("/projects/{project_id}/recurring/new", response_class=HTMLResponse)
@@ -578,6 +634,9 @@ def recurring_create(
             "keyword_suggestions": _split_list(keyword_suggestions),
             "run_type": run_type,
             "schedule_frequency": schedule_frequency,
+            # Phase 5 metadata only: which credential mode each connector used (for the badge).
+            "gsc_auth_mode": (ints.get("gsc") or {}).get("auth_mode"),
+            "ga4_auth_mode": (ints.get("ga4") or {}).get("auth_mode"),
         }
         recurring_run_id = insert_returning_id(
             conn,
@@ -605,6 +664,10 @@ def recurring_create(
             _run_ga4_check(conn, recurring_run_id, ga4_property or None, project_id=project_id)
         except Exception:
             pass  # GA4 must never break recurring-run creation
+        try:
+            _run_blog_check(conn, recurring_run_id, project_id, baseline)
+        except Exception:
+            pass  # Blog Opportunities must never break recurring-run creation
         conn.commit()
     return RedirectResponse(f"/recurring-runs/{recurring_run_id}", status_code=303)
 
@@ -691,6 +754,21 @@ def _connector_section(title: str, fetch_result: dict[str, Any], future_note: st
       <p class='muted'>{safe(fetch_result.get('message'))}</p>
     </div>
     """
+
+
+def _auth_badge(rr: dict[str, Any], key: str) -> str:
+    """Badge showing which credential mode this run used (Phase 5 metadata in settings_json).
+    Empty string for old runs that predate the metadata — so they render normally."""
+    try:
+        sj = json.loads(rr.get("settings_json") or "{}")
+    except Exception:
+        sj = {}
+    mode = sj.get(key)
+    if mode == "oauth":
+        return "<span class='pill Healthy'>Connected via Google OAuth</span>"
+    if mode in ("manual", "service_account"):
+        return "<span class='pill'>Service account / manual fallback</span>"
+    return ""
 
 
 def _gsc_section(conn, rr: dict[str, Any]) -> str:
@@ -804,21 +882,24 @@ def _gsc_section(conn, rr: dict[str, Any]) -> str:
     main_section = f"""
     <div class='section'>
       <div class='section-header'><h3>Search Console Query Check</h3>
-        <span class='pill Healthy'>Real data · {len(opportunities)} opportunities</span></div>
+        <span>{_auth_badge(rr, 'gsc_auth_mode')} <span class='pill Healthy'>Real data · {len(opportunities)} opportunities</span></span></div>
       {summary}
       {opp_block}
     </div>
     """
 
-    # Early signals — informational only; never produces recurring tasks.
+    # Early signals — informational only; never produces recurring tasks. First 20 shown.
     early_section = ""
     if early:
+        cap = 20
         srows = ""
-        for r in early:
+        for i, r in enumerate(early):
             ctr = float(r.get("ctr") or 0.0)
             pos = float(r.get("avg_position") or 0.0)
+            extra = " morerow" if i >= cap else ""
+            hide = " style='display:none'" if i >= cap else ""
             srows += (
-                f"<tr class='frow'>"
+                f"<tr class='frow{extra}'{hide}>"
                 f"<td>{page_cell(str(r.get('page_url') or ''))}</td>"
                 f"<td>{safe(r.get('query'))}</td>"
                 f"<td>{safe(int(r.get('clicks') or 0))}</td>"
@@ -826,14 +907,16 @@ def _gsc_section(conn, rr: dict[str, Any]) -> str:
                 f"<td>{ctr * 100:.1f}%</td>"
                 f"<td>{pos:.1f}</td></tr>"
             )
+        more_btn = (f"<button class='btn small secondary' style='margin-top:8px' onclick=\"toggleMore(this,'gscearly')\">Show all ({len(early)})</button>"
+                    if len(early) > cap else "")
         early_section = f"""
     <div class='section'>
       <div class='section-header'><h3>Early signals</h3>
         <span class='pill NotAvailable'>Informational · low confidence · no tasks</span></div>
       <p class='muted small'>Queries that didn't meet the opportunity thresholds (most have low impressions, under
-        {threshold} in the last 28 days). Shown for visibility only — no recurring tasks are created from these, and no
-        search volume is implied.</p>
+        {threshold} in the last 28 days). Showing first {min(cap, len(early))} of {len(early)} — no tasks, no search volume implied.</p>
       <table id='gscearly'><tr><th>Page URL</th><th>Query</th><th>Clicks</th><th>Impressions</th><th>CTR</th><th>Average Position</th></tr>{srows}</table>
+      {more_btn}
     </div>
     """
 
@@ -961,7 +1044,7 @@ def _ga4_section(conn, rr: dict[str, Any]) -> str:
     ga4_main = f"""
     <div class='section'>
       <div class='section-header'><h3>GA4 Behavior Insights</h3>
-        <span class='pill Healthy'>Real data · {len(weak)} weak pages</span></div>
+        <span>{_auth_badge(rr, 'ga4_auth_mode')} <span class='pill Healthy'>Real data · {len(weak)} weak pages</span></span></div>
       {summary}
       {weak_block}
     </div>
@@ -969,10 +1052,13 @@ def _ga4_section(conn, rr: dict[str, Any]) -> str:
 
     ga4_early = ""
     if early:
+        cap = 20
         erows = ""
-        for r in early:
+        for i, r in enumerate(early):
+            extra = " morerow" if i >= cap else ""
+            hide = " style='display:none'" if i >= cap else ""
             erows += (
-                f"<tr class='frow'>"
+                f"<tr class='frow{extra}'{hide}>"
                 f"<td>{page_cell(r.get('page_url'))}</td>"
                 f"<td>{safe(int(r.get('sessions') or 0))}</td>"
                 f"<td>{safe(int(r.get('users') or 0))}</td>"
@@ -981,19 +1067,106 @@ def _ga4_section(conn, rr: dict[str, Any]) -> str:
                 f"<td>{pct(r.get('bounce_rate'))}</td>"
                 f"<td>{secs(r.get('avg_engagement_time'))}</td></tr>"
             )
+        more_btn = (f"<button class='btn small secondary' style='margin-top:8px' onclick=\"toggleMore(this,'ga4early')\">Show all ({len(early)})</button>"
+                    if len(early) > cap else "")
         ga4_early = f"""
     <div class='section'>
       <div class='section-header'><h3>GA4 — other pages</h3>
         <span class='pill NotAvailable'>Informational · low confidence · no tasks</span></div>
       <p class='muted small'>Pages that didn't trigger a weak-behavior signal (most have low traffic, under
-        {ga4_service.MIN_SESSIONS} sessions in the last 28 days). Shown for visibility only — no recurring tasks are
-        created from these, and no conversions/revenue are implied.</p>
+        {ga4_service.MIN_SESSIONS} sessions in the last 28 days). Showing first {min(cap, len(early))} of {len(early)} —
+        no tasks, no conversions/revenue implied.</p>
       <table id='ga4early'><tr><th>Page</th><th>Sessions</th><th>Users</th><th>Views</th><th>Engagement Rate</th>
         <th>Bounce Rate</th><th>Avg Eng. Time/Session</th></tr>{erows}</table>
+      {more_btn}
     </div>
     """
 
     return ga4_main + ga4_early
+
+
+def _blog_section(conn, rr: dict[str, Any]) -> str:
+    """Render Blog Opportunities from the rows stored for this run (Phase 5). Honest empty
+    states; never recomputes or calls any API at render time."""
+    A = _ui()
+    safe, filter_bar = A.safe, A.filter_bar
+    rid = int(rr["id"])
+    rows = rows_to_dicts(conn.execute(
+        "SELECT * FROM blog_opportunities WHERE recurring_run_id = ? "
+        "ORDER BY CASE priority WHEN 'High' THEN 1 WHEN 'Medium' THEN 2 ELSE 3 END, id", (rid,)).fetchall())
+
+    if not rows:
+        gsc_n = (row_to_dict(conn.execute("SELECT COUNT(*) AS c FROM gsc_query_checks WHERE recurring_run_id=?", (rid,)).fetchone()) or {}).get("c") or 0
+        ga4_n = (row_to_dict(conn.execute("SELECT COUNT(*) AS c FROM ga4_behavior_checks WHERE recurring_run_id=?", (rid,)).fetchone()) or {}).get("c") or 0
+        msg = ("Connect Search Console or GA4 to generate data-backed blog opportunities."
+               if not gsc_n and not ga4_n
+               else "No Blog Opportunities generated from the available GSC, GA4, and audit evidence yet.")
+        return f"""
+        <div class='section'>
+          <div class='section-header'><h3>Blog Opportunities</h3><span class='pill NotAvailable'>None</span></div>
+          <p class='muted'>{safe(msg)}</p>
+        </div>
+        """
+
+    def src_tags(s: str) -> str:
+        s = str(s or "")
+        if s == "Mixed":
+            return "mixed gsc ga4 audit"
+        return {"GSC": "gsc", "GA4": "ga4", "Audit": "audit"}.get(s, "other")
+
+    def pri_pill(p: str) -> str:
+        return {"High": "Critical", "Medium": "NeedsWork", "Low": "Healthy"}.get(str(p or ""), "NotAvailable")
+
+    def card(label: str, value: Any) -> str:
+        return f"<div class='card'><strong>{escape(label)}</strong><span class='kpi'>{safe(value)}</span></div>"
+
+    total = len(rows)
+    high = sum(1 for r in rows if r.get("priority") == "High")
+    gsc_b = sum(1 for r in rows if str(r.get("source_of_opportunity")) in ("GSC", "Mixed"))
+    ga4_b = sum(1 for r in rows if str(r.get("source_of_opportunity")) in ("GA4", "Mixed"))
+    audit_b = sum(1 for r in rows if str(r.get("source_of_opportunity")) in ("Audit", "Mixed"))
+
+    trows = ""
+    for r in rows:
+        pr = str(r.get("priority") or "")
+        src = str(r.get("source_of_opportunity") or "")
+        url = str(r.get("suggested_url") or "")
+        url_cell = (f"<a href='{escape(url)}' target='_blank' rel='noopener'>{safe(url[:50])}</a>"
+                    if url.startswith("http") else safe(url or "—"))
+        brief_html = safe(r.get("suggested_outline") or "").replace("\n", "<br>")
+        trows += (
+            f"<tr class='frow' data-f='{str(pr).lower()} {src_tags(src)}'>"
+            f"<td>{safe(r.get('blog_topic'))}</td>"
+            f"<td>{safe(r.get('target_keyword'))}</td>"
+            f"<td>{safe(src)}</td>"
+            f"<td class='small'>{safe(r.get('search_demand_evidence'))}</td>"
+            f"<td>{url_cell}</td>"
+            f"<td class='small'>{safe(r.get('internal_links_to_add'))}<br><span class='muted'>Anchor: {safe(r.get('suggested_anchor_text'))}</span></td>"
+            f"<td><span class='pill {pri_pill(pr)}'>{safe(pr)}</span></td>"
+            f"<td class='small'>{brief_html}</td>"
+            f"<td class='small'>{safe(r.get('next_action'))}<br><span class='muted'>{safe(r.get('recommendation'))}</span></td></tr>"
+        )
+
+    filters = [("all", "All"), ("high", "High"), ("medium", "Medium"), ("low", "Low"),
+               ("gsc", "GSC"), ("ga4", "GA4"), ("audit", "Audit")]
+    return f"""
+    <div class='section'>
+      <div class='section-header'><h3>Blog Opportunities</h3>
+        <span class='pill Healthy'>{total} opportunities</span></div>
+      <p class='muted small'>Generated from real Search Console, GA4 and on-page audit evidence stored for this run.
+        Briefs are SEO outlines for a writer — not auto-generated articles. No search volume is invented.</p>
+      <div class='cards'>
+        {card('Total', total)}
+        {card('High priority', high)}
+        {card('GSC-based', gsc_b)}
+        {card('GA4-based', ga4_b)}
+        {card('Audit-based', audit_b)}
+      </div>
+      {filter_bar('blogtbl', filters)}
+      <table id='blogtbl'><tr><th>Blog Topic</th><th>Target Keyword</th><th>Source</th><th>Supporting Evidence</th>
+        <th>Suggested URL</th><th>Internal Links / Anchor</th><th>Priority</th><th>Content Brief</th><th>Next Action</th></tr>{trows}</table>
+    </div>
+    """
 
 
 @router.get("/recurring-runs/{rid}", response_class=HTMLResponse)
@@ -1007,6 +1180,7 @@ def recurring_report(rid: int):
         baseline_block = _baseline_loaded_block(conn, rr)
         gsc_section = _gsc_section(conn, rr)
         ga4_section = _ga4_section(conn, rr)
+        blog_section = _blog_section(conn, rr)
     s = rr["summary"]
 
     def card(label: str, value: Any, cls: str = "") -> str:
@@ -1089,20 +1263,16 @@ def recurring_report(rid: int):
             "<p class='muted'>No open issues were recorded in the baseline audit — nothing to recheck.</p></div>"
         )
 
-    # 5/6/7/8. External connectors. Search Console (Phase 2) is rendered from stored rows
-    # (built above inside the DB block); GA4 + Trends remain graceful stubs.
-    trends_section = _connector_section(
-        "Google Trends Insights",
-        trends_service.fetch_trends_report(niche=rr.get("website_niche")),
-        "When connected: rising / stable / declining / seasonal direction for niche and suggested keywords.",
-    )
-    # GA4 Behavior (Phase 3) is rendered from stored rows (built above in the DB block).
-    blog_section = """
+    # Trends stays a later-phase placeholder (Phase 5 excludes it by product decision).
+    trends_section = """
     <div class='section'>
-      <div class='section-header'><h3>Blog Opportunities</h3><span class='pill NotAvailable'>Later phase</span></div>
-      <p class='muted'>Blog opportunity synthesis (keyword gaps + Search Console + Trends + GA4 weak pages + RSS) is implemented in a later phase.</p>
+      <div class='section-header'><h3>Google Trends</h3><span class='pill NotAvailable'>Later phase</span></div>
+      <p class='muted'>Google Trends is not part of this phase. Blog Opportunities are generated from Search Console,
+        GA4 and on-page audit evidence without Trends.</p>
     </div>
     """
+    # GA4 Behavior (Phase 3) + Blog Opportunities (Phase 5) render from stored rows
+    # (built above inside the DB block as ga4_section / blog_section).
 
     # 9. Recurring task list (inline preview + link)
     task_rows = "".join(
@@ -1122,16 +1292,37 @@ def recurring_report(rid: int):
     </div>
     """
 
-    # 10. Next actions
-    next_items = [
-        f"<li>{safe(r.get('next_action'))} <span class='muted small'>({check_label(r.get('check_type'))})</span></li>"
-        for r in rr["rechecks"] if str(r.get("result")) != "Fixed"
-    ][:12]
-    next_section = (
-        "<div class='section'><div class='section-header'><h3>Next Actions</h3></div><ul>"
-        + ("".join(next_items) or "<li class='muted'>No follow-up actions — all rechecked issues are fixed.</li>")
-        + "</ul></div>"
-    )
+    # 10. Next actions — when there is no newer On-Page audit, show ONE clean message + CTA
+    #     (not a repeated "run a new audit" bullet per issue). Otherwise dedupe bullets.
+    no_newer_audit = (not rr.get("compare_run_id")) or (rr.get("baseline_run_id") == rr.get("compare_run_id"))
+    if no_newer_audit:
+        next_section = f"""
+        <div class='section'>
+          <div class='section-header'><h3>Next Actions</h3></div>
+          <p>No newer On-Page audit found yet. Run a new On-Page audit first, then re-run this recurring check to
+            compare Fixed / Still Open results.</p>
+          <a class='btn' href='/audits/new?project_id={rr.get('pid')}'>Run new On-Page audit</a>
+        </div>
+        """
+    else:
+        seen: set[str] = set()
+        next_items: list[str] = []
+        for r in rr["rechecks"]:
+            if str(r.get("result")) == "Fixed":
+                continue
+            na = str(r.get("next_action") or "").strip()
+            key = na.lower()
+            if not na or key in seen:
+                continue
+            seen.add(key)
+            next_items.append(f"<li>{safe(na)} <span class='muted small'>({check_label(r.get('check_type'))})</span></li>")
+            if len(next_items) >= 12:
+                break
+        next_section = (
+            "<div class='section'><div class='section-header'><h3>Next Actions</h3></div><ul>"
+            + ("".join(next_items) or "<li class='muted'>No follow-up actions — all rechecked issues are fixed.</li>")
+            + "</ul></div>"
+        )
 
     # SaaS-style tabbed layout: each section is its own tab so GSC/GA4/Trends/Blog are
     # always one click away, never behind 1000+ recheck rows. JS/CSS are scoped to this
@@ -1174,6 +1365,14 @@ def recurring_report(rid: int):
         if(history.replaceState){history.replaceState(null,'','#tab-'+name);}
       }
       window.showReportTab=show;
+      window.toggleMore=function(btn,tableId){
+        var t=document.getElementById(tableId); if(!t) return;
+        var rows=t.querySelectorAll('tr.morerow'); if(!rows.length) return;
+        var hidden=rows[0].style.display==='none';
+        for(var i=0;i<rows.length;i++){rows[i].style.display=hidden?'':'none';}
+        if(!btn.getAttribute('data-label')) btn.setAttribute('data-label', btn.textContent);
+        btn.textContent=hidden?'Collapse':btn.getAttribute('data-label');
+      };
       document.addEventListener('DOMContentLoaded',function(){
         var h=(location.hash||'').replace('#tab-','');
         var names=[];var ps=document.querySelectorAll('[data-tabpanel]');
