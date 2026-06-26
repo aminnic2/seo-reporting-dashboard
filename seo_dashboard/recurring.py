@@ -18,9 +18,12 @@ import cycle. Low-level DB helpers come straight from ``db``.
 """
 from __future__ import annotations
 
+import csv
 import datetime as _dt
+import io
 import json
 import os
+import re
 import time
 from html import escape
 from pathlib import Path
@@ -28,7 +31,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, Form, HTTPException, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 from .db import DEFAULT_DB_PATH, connect, insert_returning_id, row_to_dict, rows_to_dicts
 from .integrations import ga4_service, search_console_service, trends_service
@@ -987,7 +990,7 @@ def _gsc_section(conn, rr: dict[str, Any]) -> str:
     main_section = f"""
     <div class='section'>
       <div class='section-header'><h3>Search Console Query Check</h3>
-        <span>{_auth_badge(rr, 'gsc_auth_mode')} <span class='pill Healthy'>Real data · {len(opportunities)} opportunities</span></span></div>
+        <span style='display:flex;gap:8px;align-items:center;flex-wrap:wrap'>{_auth_badge(rr, 'gsc_auth_mode')}<span class='pill Healthy'>Real data · {len(opportunities)} opportunities</span>{_export_btn(rid, 'gsc-opportunities')}</span></div>
       {summary}
       {opp_block}
     </div>
@@ -1017,7 +1020,7 @@ def _gsc_section(conn, rr: dict[str, Any]) -> str:
         early_section = f"""
     <div class='section'>
       <div class='section-header'><h3>Early signals</h3>
-        <span class='pill NotAvailable'>Informational · low confidence · no tasks</span></div>
+        <span style='display:flex;gap:8px;align-items:center;flex-wrap:wrap'><span class='pill NotAvailable'>Informational · low confidence · no tasks</span>{_export_btn(rid, 'gsc-early')}</span></div>
       <p class='muted small'>Queries that didn't meet the opportunity thresholds (most have low impressions, under
         {threshold} in {dr_inline}). Showing first {min(cap, len(early))} of {len(early)} — no tasks, no search volume implied.</p>
       <div class='tablewrap'><table id='gscearly'><tr><th>Page URL</th><th>Query</th><th>Clicks</th><th>Impressions</th><th>CTR</th><th>Average Position</th></tr>{srows}</table></div>
@@ -1150,7 +1153,7 @@ def _ga4_section(conn, rr: dict[str, Any]) -> str:
     ga4_main = f"""
     <div class='section'>
       <div class='section-header'><h3>GA4 Behavior Insights</h3>
-        <span>{_auth_badge(rr, 'ga4_auth_mode')} <span class='pill Healthy'>Real data · {len(weak)} weak pages</span></span></div>
+        <span style='display:flex;gap:8px;align-items:center;flex-wrap:wrap'>{_auth_badge(rr, 'ga4_auth_mode')}<span class='pill Healthy'>Real data · {len(weak)} weak pages</span>{_export_btn(rid, 'ga4-weak')}</span></div>
       {summary}
       {weak_block}
     </div>
@@ -1178,7 +1181,7 @@ def _ga4_section(conn, rr: dict[str, Any]) -> str:
         ga4_early = f"""
     <div class='section'>
       <div class='section-header'><h3>GA4 — other pages</h3>
-        <span class='pill NotAvailable'>Informational · low confidence · no tasks</span></div>
+        <span style='display:flex;gap:8px;align-items:center;flex-wrap:wrap'><span class='pill NotAvailable'>Informational · low confidence · no tasks</span>{_export_btn(rid, 'ga4-other')}</span></div>
       <p class='muted small'>Pages that didn't trigger a weak-behavior signal (most have low traffic, under
         {ga4_service.MIN_SESSIONS} sessions in {dr_inline}). Showing first {min(cap, len(early))} of {len(early)} —
         no tasks, no conversions/revenue implied.</p>
@@ -1293,7 +1296,7 @@ def _blog_section(conn, rr: dict[str, Any]) -> str:
     return f"""
     <div class='section'>
       <div class='section-header'><h3>Blog Opportunities</h3>
-        <span class='pill Healthy'>{total} opportunities</span></div>
+        <span style='display:flex;gap:8px;align-items:center;flex-wrap:wrap'><span class='pill Healthy'>{total} opportunities</span>{_export_btn(rid, 'blog')}</span></div>
       <p class='muted small'>Generated from real Search Console, GA4 and on-page audit evidence stored for this run.
         Briefs are SEO outlines for a writer — not auto-generated articles. No search volume is invented.</p>
       <div class='cards'>
@@ -1382,7 +1385,7 @@ def recurring_report(rid: int):
         recheck_section = f"""
         <div class='section'>
           <div class='section-header'><h3>Recheck Existing Issues</h3>
-            <span class='pill'>{total_issues} issues</span></div>
+            <span style='display:flex;gap:8px;align-items:center;flex-wrap:wrap'><span class='pill'>{total_issues} issues</span>{_export_btn(rid, 'rechecks')}</span></div>
           <div class='cards'>
             {card('Fixed', s.get('fixed_count') or 0)}
             {card('Improved', s.get('improved_count') or 0)}
@@ -1429,7 +1432,7 @@ def recurring_report(rid: int):
     tasks_section = f"""
     <div class='section'>
       <div class='section-header'><h3>Recurring Task List</h3>
-        <a class='btn small secondary' href='/recurring-runs/{rid}/tasks'>Open full task board</a></div>
+        <span style='display:flex;gap:8px;align-items:center;flex-wrap:wrap'>{_export_btn(rid, 'tasks')}<a class='btn small secondary' href='/recurring-runs/{rid}/tasks'>Open full task board</a></span></div>
       <div class='tablewrap'><table><tr><th>Task</th><th>Category</th><th>Page</th><th>Priority</th><th>Recommendation</th><th>Status</th><th>Recheck?</th></tr>
         {task_rows or "<tr><td colspan='7' class='muted'>No recurring tasks — everything is fixed or there were no issues.</td></tr>"}</table></div>
     </div>
@@ -1554,6 +1557,7 @@ def recurring_report(rid: int):
       </div>
       {_dr_notice}
       <div class='report-actions'>
+        <a class='btn secondary' href='/recurring-runs/{rid}/export/summary.csv'>⬇ Export full report (CSV)</a>
         <a class='btn secondary' href='/projects/{_pid}/recurring/new'>↻ Run new recurring report</a>
         <a class='btn secondary' href='/audits/new?project_id={_pid}'>Run new On-Page audit</a>
       </div>
@@ -1632,6 +1636,192 @@ def recurring_rechecks(rid: int, status: str = "", offset: int = 0):
     <p class='muted small' style='margin-top:10px'>Showing {start}–{end} of {total}. {prev_link} {next_link}</p>
     """
     return A.html_page(f"Rechecks · {site_name(rr['domain'])}", body)
+
+
+# --------------------------------------------------------------------------- #
+# CSV export (Phase 6.2) — STORED rows only; no recompute, no GSC/GA4 API calls
+# --------------------------------------------------------------------------- #
+def _domain_slug(domain: Any) -> str:
+    host = re.sub(r"^www\.", "", _ui().site_name(domain))
+    parts = host.split(".")
+    if len(parts) > 1:
+        parts = parts[:-1]  # drop the TLD for a cleaner filename
+    return re.sub(r"[^a-z0-9]+", "-", "-".join(parts).lower()).strip("-") or "site"
+
+
+def _csv_pct(v: Any) -> str:
+    try:
+        return f"{float(v) * 100:.1f}%"
+    except (TypeError, ValueError):
+        return ""
+
+
+def _csv_pos(v: Any) -> str:
+    try:
+        return f"{float(v):.1f}"
+    except (TypeError, ValueError):
+        return ""
+
+
+def _csv_secs(v: Any) -> str:
+    try:
+        return f"{float(v):.0f}s"
+    except (TypeError, ValueError):
+        return ""
+
+
+def _export_btn(rid: int, section: str, label: str = "Export CSV") -> str:
+    return f"<a class='btn small secondary' href='/recurring-runs/{rid}/export/{section}.csv'>{escape(label)}</a>"
+
+
+def _rows_for(conn, rid: int, table: str, where: str = "", order: str = "id") -> list[dict[str, Any]]:
+    # table/where/order are hardcoded literals from the builders below (no user input).
+    try:
+        sql = f"SELECT * FROM {table} WHERE recurring_run_id = ?{(' AND ' + where) if where else ''} ORDER BY {order}"
+        return rows_to_dicts(conn.execute(sql, (rid,)).fetchall())
+    except Exception:
+        return []
+
+
+def _build_summary_csv(conn, rr):
+    A = _ui()
+    rid = int(rr["id"])
+    s = row_to_dict(conn.execute("SELECT * FROM recurring_report_summary WHERE recurring_run_id = ?", (rid,)).fetchone()) or {}
+    opp = _count_opportunities(conn, rid)
+    dr = _date_range_of(rr)
+    header = ["Metric", "Value"]
+    rows = [
+        ("Website", A.site_name(rr.get("domain"))),
+        ("Report date", rr.get("created_at")),
+        ("Date range", dr["label"]),
+        ("Run type", rr.get("run_type")),
+        ("Baseline run", rr.get("baseline_run_id")),
+        ("Compare/latest run", rr.get("compare_run_id")),
+        ("Total issues", s.get("total_issues") or 0),
+        ("Fixed", s.get("fixed_count") or 0),
+        ("Improved", s.get("improved_count") or 0),
+        ("Still open", (s.get("still_open_count") or 0) + (s.get("declined_count") or 0)),
+        ("Not rechecked", s.get("not_rechecked_count") or 0),
+        ("GSC opportunities", opp["gsc"]),
+        ("GA4 weak pages", opp["ga4"]),
+        ("Blog opportunities", opp["blog"]),
+        ("Executive summary", s.get("executive_summary") or ""),
+    ]
+    return header, rows
+
+
+def _build_rechecks_csv(conn, rr):
+    A = _ui()
+    rows_db = _rows_for(conn, int(rr["id"]), "recurring_issue_rechecks")
+    header = ["Issue", "Page URL", "Previous Status", "Current Status", "Result",
+              "What We Found", "Recommendation", "Priority", "Done", "Next Action"]
+    rows = [(A.check_label(r.get("check_type")), r.get("page_url"), r.get("previous_status"),
+             r.get("current_status"), r.get("result"), r.get("what_found"), r.get("recommendation"),
+             r.get("priority"), r.get("done"), r.get("next_action")) for r in rows_db]
+    return header, rows
+
+
+def _build_gsc_opps_csv(conn, rr):
+    rows_db = _rows_for(conn, int(rr["id"]), "gsc_query_checks",
+                        where="opportunity_type IS NOT NULL AND opportunity_type <> ''", order="impressions DESC, id")
+    header = ["Page URL", "Query", "Clicks", "Impressions", "CTR", "Average Position",
+              "Opportunity Type", "What We Found", "Recommendation"]
+    rows = [(r.get("page_url"), r.get("query"), int(r.get("clicks") or 0), int(r.get("impressions") or 0),
+             _csv_pct(r.get("ctr")), _csv_pos(r.get("avg_position")), r.get("opportunity_type"),
+             r.get("what_found"), r.get("recommendation")) for r in rows_db]
+    return header, rows
+
+
+def _build_gsc_early_csv(conn, rr):
+    rows_db = _rows_for(conn, int(rr["id"]), "gsc_query_checks",
+                        where="(opportunity_type IS NULL OR opportunity_type = '')", order="impressions DESC, id")
+    header = ["Page URL", "Query", "Clicks", "Impressions", "CTR", "Average Position"]
+    rows = [(r.get("page_url"), r.get("query"), int(r.get("clicks") or 0), int(r.get("impressions") or 0),
+             _csv_pct(r.get("ctr")), _csv_pos(r.get("avg_position"))) for r in rows_db]
+    return header, rows
+
+
+def _build_ga4_weak_csv(conn, rr):
+    rows_db = _rows_for(conn, int(rr["id"]), "ga4_behavior_checks",
+                        where="weak_page_reason IS NOT NULL AND weak_page_reason <> ''", order="sessions DESC, id")
+    header = ["Page", "Sessions", "Users", "Views", "Engagement Rate", "Bounce Rate",
+              "Avg Engagement Time/Session", "Weak Page Reason", "What We Found", "Recommendation"]
+    rows = [(r.get("page_url"), int(r.get("sessions") or 0), int(r.get("users") or 0), int(r.get("views") or 0),
+             _csv_pct(r.get("engagement_rate")), _csv_pct(r.get("bounce_rate")), _csv_secs(r.get("avg_engagement_time")),
+             r.get("weak_page_reason"), r.get("what_found"), r.get("recommendation")) for r in rows_db]
+    return header, rows
+
+
+def _build_ga4_other_csv(conn, rr):
+    rows_db = _rows_for(conn, int(rr["id"]), "ga4_behavior_checks",
+                        where="(weak_page_reason IS NULL OR weak_page_reason = '')", order="sessions DESC, id")
+    header = ["Page", "Sessions", "Users", "Views", "Engagement Rate", "Bounce Rate", "Avg Engagement Time/Session"]
+    rows = [(r.get("page_url"), int(r.get("sessions") or 0), int(r.get("users") or 0), int(r.get("views") or 0),
+             _csv_pct(r.get("engagement_rate")), _csv_pct(r.get("bounce_rate")), _csv_secs(r.get("avg_engagement_time"))) for r in rows_db]
+    return header, rows
+
+
+def _build_blog_csv(conn, rr):
+    rows_db = _rows_for(conn, int(rr["id"]), "blog_opportunities",
+                        order="CASE priority WHEN 'High' THEN 1 WHEN 'Medium' THEN 2 ELSE 3 END, id")
+    header = ["Blog Topic", "Target Keyword", "Source", "Priority", "Supporting Evidence",
+              "Existing Page", "Proposed URL", "Internal Links", "Suggested Anchor",
+              "Content Brief", "Why This Helps SEO", "Next Action"]
+    rows = [(r.get("blog_topic"), r.get("target_keyword"), r.get("source_of_opportunity"), r.get("priority"),
+             r.get("search_demand_evidence"), r.get("target_page"), r.get("suggested_url"),
+             r.get("internal_links_to_add"), r.get("suggested_anchor_text"), r.get("suggested_outline"),
+             r.get("recommendation"), r.get("next_action")) for r in rows_db]
+    return header, rows
+
+
+def _build_tasks_csv(conn, rr):
+    rows_db = _rows_for(conn, int(rr["id"]), "recurring_tasks")
+    header = ["Task", "Category", "Page URL", "Priority", "What We Found", "Recommendation",
+              "Owner", "Status", "Due Date", "Recheck Needed"]
+    rows = [(r.get("task"), r.get("category"), r.get("page_url"), r.get("priority"), r.get("what_found"),
+             r.get("recommendation"), r.get("owner"), r.get("status"), r.get("due_date"), r.get("recheck_needed")) for r in rows_db]
+    return header, rows
+
+
+_EXPORT_SECTIONS = {
+    "summary": _build_summary_csv,
+    "rechecks": _build_rechecks_csv,
+    "gsc-opportunities": _build_gsc_opps_csv,
+    "gsc-early": _build_gsc_early_csv,
+    "ga4-weak": _build_ga4_weak_csv,
+    "ga4-other": _build_ga4_other_csv,
+    "blog": _build_blog_csv,
+    "tasks": _build_tasks_csv,
+}
+
+
+@router.get("/recurring-runs/{rid}/export/{section}.csv")
+def recurring_export(rid: int, section: str):
+    """Stream a CSV of STORED rows for one report section. No recompute, no API calls.
+    Empty sections return a valid CSV with headers and no data rows."""
+    builder = _EXPORT_SECTIONS.get(section)
+    if builder is None:
+        raise HTTPException(status_code=404, detail="Unknown export section")
+    with connect(DB_PATH) as conn:
+        rr = row_to_dict(conn.execute(
+            "SELECT rr.*, p.domain, p.id AS pid FROM recurring_runs rr "
+            "JOIN projects p ON p.id = rr.project_id WHERE rr.id = ?", (rid,)).fetchone())
+        if not rr:
+            raise HTTPException(status_code=404, detail="Recurring run not found")
+        header, rows = builder(conn, rr)
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(header)
+    for row in rows:
+        writer.writerow(["" if v is None else v for v in row])
+    date = (str(rr.get("created_at") or "")[:10]) or _dt.date.today().isoformat()
+    filename = f"{_domain_slug(rr.get('domain'))}_{section}_{date}.csv"
+    return Response(
+        buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @router.get("/recurring-runs/{rid}/tasks", response_class=HTMLResponse)
