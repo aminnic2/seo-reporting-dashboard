@@ -1573,6 +1573,14 @@ def html_page(title: str, body: str) -> HTMLResponse:
             .tree a {{ text-decoration: none; }}
             .tree a:hover {{ text-decoration: underline; }}
             .tree .cnt {{ color: #666; font-size: 12px; }}
+            /* Phase 6.0 — wide tables scroll inside their card, never the whole page */
+            .tablewrap {{ overflow-x: auto; max-width: 100%; -webkit-overflow-scrolling: touch; border: 1px solid #eceef2; border-radius: 8px; }}
+            .tablewrap table {{ min-width: 680px; box-shadow: none; }}
+            .report-actions {{ display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 2px; }}
+            .report-meta {{ display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: center; color: #5b6472; font-size: 13px; margin: 4px 0 0; }}
+            .report-meta .pill {{ font-size: 11px; }}
+            .fbar button.active {{ background: #0b57d0; border-color: #0b57d0; color: #fff; }}
+            @media (max-width: 720px) {{ .cards {{ grid-template-columns: repeat(2, minmax(140px, 1fr)); }} }}
           </style>
         </head>
         <body><header><strong>SEO Dashboard</strong><nav><a href="/">Home</a><a href="/logout">Logout</a></nav></header><main>{body}</main>

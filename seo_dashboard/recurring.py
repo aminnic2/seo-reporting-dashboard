@@ -882,8 +882,8 @@ def _gsc_section(conn, rr: dict[str, Any]) -> str:
       <div class='section-header' style='margin:14px 0 6px'><strong style='font-size:15px'>Opportunities</strong>
         <span class='pill'>{len(opportunities)} · {low} low-CTR · {sd} striking · {can} cannibalization</span></div>
       {filter_bar('gscopp', opp_filters)}
-      <table id='gscopp'><tr><th>Page URL</th><th>Query</th><th>Clicks</th><th>Impressions</th><th>CTR</th>
-        <th>Average Position</th><th>Opportunity Type</th><th>What We Found</th><th>Recommendation</th></tr>{orows}</table>
+      <div class='tablewrap'><table id='gscopp'><tr><th>Page URL</th><th>Query</th><th>Clicks</th><th>Impressions</th><th>CTR</th>
+        <th>Average Position</th><th>Opportunity Type</th><th>What We Found</th><th>Recommendation</th></tr>{orows}</table></div>
         """
     else:
         opp_block = f"""
@@ -930,7 +930,7 @@ def _gsc_section(conn, rr: dict[str, Any]) -> str:
         <span class='pill NotAvailable'>Informational · low confidence · no tasks</span></div>
       <p class='muted small'>Queries that didn't meet the opportunity thresholds (most have low impressions, under
         {threshold} in the last 28 days). Showing first {min(cap, len(early))} of {len(early)} — no tasks, no search volume implied.</p>
-      <table id='gscearly'><tr><th>Page URL</th><th>Query</th><th>Clicks</th><th>Impressions</th><th>CTR</th><th>Average Position</th></tr>{srows}</table>
+      <div class='tablewrap'><table id='gscearly'><tr><th>Page URL</th><th>Query</th><th>Clicks</th><th>Impressions</th><th>CTR</th><th>Average Position</th></tr>{srows}</table></div>
       {more_btn}
     </div>
     """
@@ -1044,8 +1044,8 @@ def _ga4_section(conn, rr: dict[str, Any]) -> str:
       <div class='section-header' style='margin:14px 0 6px'><strong style='font-size:15px'>Weak pages</strong>
         <span class='pill'>{len(weak)} weak · each becomes a task</span></div>
       {filter_bar('ga4weak', weak_filters)}
-      <table id='ga4weak'><tr><th>Page</th><th>Sessions</th><th>Users</th><th>Views</th><th>Engagement Rate</th>
-        <th>Bounce Rate</th><th>Avg Eng. Time/Session</th><th>Weak Page Reason</th><th>What We Found</th><th>Recommendation</th></tr>{wrows}</table>
+      <div class='tablewrap'><table id='ga4weak'><tr><th>Page</th><th>Sessions</th><th>Users</th><th>Views</th><th>Engagement Rate</th>
+        <th>Bounce Rate</th><th>Avg Eng. Time/Session</th><th>Weak Page Reason</th><th>What We Found</th><th>Recommendation</th></tr>{wrows}</table></div>
         """
     else:
         weak_block = """
@@ -1091,8 +1091,8 @@ def _ga4_section(conn, rr: dict[str, Any]) -> str:
       <p class='muted small'>Pages that didn't trigger a weak-behavior signal (most have low traffic, under
         {ga4_service.MIN_SESSIONS} sessions in the last 28 days). Showing first {min(cap, len(early))} of {len(early)} —
         no tasks, no conversions/revenue implied.</p>
-      <table id='ga4early'><tr><th>Page</th><th>Sessions</th><th>Users</th><th>Views</th><th>Engagement Rate</th>
-        <th>Bounce Rate</th><th>Avg Eng. Time/Session</th></tr>{erows}</table>
+      <div class='tablewrap'><table id='ga4early'><tr><th>Page</th><th>Sessions</th><th>Users</th><th>Views</th><th>Engagement Rate</th>
+        <th>Bounce Rate</th><th>Avg Eng. Time/Session</th></tr>{erows}</table></div>
       {more_btn}
     </div>
     """
@@ -1303,9 +1303,9 @@ def recurring_report(rid: int):
             <summary>View details</summary>
             <p class='muted small' style='margin:8px 0'>{more}</p>
             {filter_bar('recheck', recheck_filters)}
-            <table id='recheck'><tr><th>Issue</th><th>Page URL</th><th>Previous Status</th><th>Current Status</th>
+            <div class='tablewrap'><table id='recheck'><tr><th>Issue</th><th>Page URL</th><th>Previous Status</th><th>Current Status</th>
               <th>Result</th><th>What We Found</th><th>Recommendation</th><th>Priority</th><th>Done?</th><th>Next Action</th></tr>
-              {first20}</table>
+              {first20}</table></div>
           </details>
         </div>
         """
@@ -1339,8 +1339,8 @@ def recurring_report(rid: int):
     <div class='section'>
       <div class='section-header'><h3>Recurring Task List</h3>
         <a class='btn small secondary' href='/recurring-runs/{rid}/tasks'>Open full task board</a></div>
-      <table><tr><th>Task</th><th>Category</th><th>Page</th><th>Priority</th><th>Recommendation</th><th>Status</th><th>Recheck?</th></tr>
-        {task_rows or "<tr><td colspan='7' class='muted'>No recurring tasks — everything is fixed or there were no issues.</td></tr>"}</table>
+      <div class='tablewrap'><table><tr><th>Task</th><th>Category</th><th>Page</th><th>Priority</th><th>Recommendation</th><th>Status</th><th>Recheck?</th></tr>
+        {task_rows or "<tr><td colspan='7' class='muted'>No recurring tasks — everything is fixed or there were no issues.</td></tr>"}</table></div>
     </div>
     """
 
@@ -1443,12 +1443,25 @@ def recurring_report(rid: int):
     })();
     </script>
     """
+    _pid = rr.get("pid")
+    _gsc_src = (f"<span class='pill {'Healthy' if rr.get('gsc_property') else 'NotAvailable'}'>"
+                f"Search Console: {'connected' if rr.get('gsc_property') else 'not connected'}</span>")
+    _ga4_src = (f"<span class='pill {'Healthy' if rr.get('ga4_property') else 'NotAvailable'}'>"
+                f"GA4: {'connected' if rr.get('ga4_property') else 'not connected'}</span>")
     body = f"""
     <div class='report-head'>
       <h1 class='report-title'>Final Recurring SEO Report · {safe(site_name(rr['domain']))}</h1>
-      <p class='muted'><a href='/projects/{rr['pid']}'>← {safe(site_name(rr['domain']))}</a> ·
-        {safe(rr.get('created_at'))} · run type: {safe(rr.get('run_type'))} ·
-        schedule: {safe(rr.get('schedule_frequency'))}</p>
+      <div class='report-meta'>
+        <a href='/projects/{_pid}'>← {safe(site_name(rr['domain']))}</a>
+        <span>{safe(rr.get('created_at'))}</span>
+        <span class='pill'>Run: {safe(rr.get('run_type'))}</span>
+        <span class='pill'>Window: last 28 days</span>
+        {_gsc_src} {_ga4_src}
+      </div>
+      <div class='report-actions'>
+        <a class='btn secondary' href='/projects/{_pid}/recurring/new'>↻ Run new recurring report</a>
+        <a class='btn secondary' href='/audits/new?project_id={_pid}'>Run new On-Page audit</a>
+      </div>
     </div>
     {tab_css}
     <div class='tabnav'>{nav_btns}</div>
@@ -1519,8 +1532,8 @@ def recurring_rechecks(rid: int, status: str = "", offset: int = 0):
       <a class='btn secondary' href='/recurring-runs/{rid}'>← Back to report</a></div>
     <p class='muted'>{safe(site_name(rr['domain']))} · {total} issues{(' · ' + escape(result_filter)) if result_filter else ''}</p>
     <div class='fbar'>{filt}</div>
-    <table><tr><th>Issue</th><th>Page URL</th><th>Previous Status</th><th>Current Status</th><th>Result</th>
-      <th>What We Found</th><th>Recommendation</th><th>Priority</th><th>Done?</th><th>Next Action</th></tr>{body_rows}</table>
+    <div class='tablewrap'><table><tr><th>Issue</th><th>Page URL</th><th>Previous Status</th><th>Current Status</th><th>Result</th>
+      <th>What We Found</th><th>Recommendation</th><th>Priority</th><th>Done?</th><th>Next Action</th></tr>{body_rows}</table></div>
     <p class='muted small' style='margin-top:10px'>Showing {start}–{end} of {total}. {prev_link} {next_link}</p>
     """
     return A.html_page(f"Rechecks · {site_name(rr['domain'])}", body)
@@ -1547,9 +1560,9 @@ def recurring_tasks_board(rid: int):
       <a class='btn secondary' href='/recurring-runs/{rid}'>← Back to report</a></div>
     <p class='muted'>{A.site_name(rr['domain'])} · recurring run {rid}</p>
     {filter_bar('rtasks', filters)}
-    <table id='rtasks'><tr><th>Task</th><th>Category</th><th>Page URL</th><th>Priority</th>
+    <div class='tablewrap'><table id='rtasks'><tr><th>Task</th><th>Category</th><th>Page URL</th><th>Priority</th>
       <th>What We Found</th><th>Recommendation</th><th>Owner</th><th>Status</th><th>Due</th><th>Recheck?</th></tr>
-      {rows or "<tr><td colspan='10' class='muted'>No recurring tasks.</td></tr>"}</table>
+      {rows or "<tr><td colspan='10' class='muted'>No recurring tasks.</td></tr>"}</table></div>
     """
     return A.html_page(f"Recurring Tasks · {A.site_name(rr['domain'])}", body)
 
@@ -1595,7 +1608,7 @@ def project_recurring_block(conn, project_id: int) -> str:
       </div>
       <p><a class='btn' href='/recurring-runs/{int(latest['id'])}'>Open latest recurring report</a></p>
       <details class='tree'><summary>Recurring run history ({len(runs)})</summary>
-        <table><tr><th>Run</th><th>Date</th><th>Type</th><th>Schedule</th></tr>{history}</table>
+        <div class='tablewrap'><table><tr><th>Run</th><th>Date</th><th>Type</th><th>Schedule</th></tr>{history}</table></div>
       </details>
     </div>
     """
