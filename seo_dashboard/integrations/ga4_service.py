@@ -212,7 +212,7 @@ def _parse_response(resp: dict[str, Any]) -> list[dict[str, Any]]:
 
 def fetch_behavior_report(
     property_id: str | None, *, days: int = DEFAULT_DAYS, row_limit: int = DEFAULT_ROW_LIMIT,
-    credentials: Any = None, **_: Any
+    credentials: Any = None, start_date: str | None = None, end_date: str | None = None, **_: Any
 ) -> dict[str, Any]:
     """Fetch GA4 behavior rows for the property over the last ``days``.
 
@@ -240,14 +240,17 @@ def fetch_behavior_report(
     except Exception as e:
         return {"configured": False, "message": _friendly_error(e, prop), **none_result}
 
-    end = _dt.date.today()
-    start = end - _dt.timedelta(days=max(1, int(days)))
+    if start_date and end_date:
+        start_iso, end_iso = str(start_date), str(end_date)
+    else:
+        end = _dt.date.today()
+        start_iso, end_iso = (end - _dt.timedelta(days=max(1, int(days)))).isoformat(), end.isoformat()
 
     def _query(dimension: str) -> dict[str, Any]:
         body = {
             "dimensions": [{"name": dimension}],
             "metrics": [{"name": m} for m in METRICS],
-            "dateRanges": [{"startDate": start.isoformat(), "endDate": end.isoformat()}],
+            "dateRanges": [{"startDate": start_iso, "endDate": end_iso}],
             "orderBys": [{"metric": {"metricName": "sessions"}, "desc": True}],
             "limit": max(1, int(row_limit)),
         }

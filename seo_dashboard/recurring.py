@@ -18,6 +18,7 @@ import cycle. Low-level DB helpers come straight from ``db``.
 """
 from __future__ import annotations
 
+import datetime as _dt
 import json
 import os
 import time
@@ -34,6 +35,64 @@ from .integrations import ga4_service, search_console_service, trends_service
 
 DB_PATH = Path(os.environ.get("SEO_DASHBOARD_DB", str(DEFAULT_DB_PATH)))
 router = APIRouter(tags=["recurring"])
+
+# --------------------------------------------------------------------------- #
+# Date range (Phase 6.1) — presets + custom, validated; stored in settings_json
+# --------------------------------------------------------------------------- #
+GSC_MAX_LOOKBACK_DAYS = 480  # ~16 months (Search Console limit)
+
+
+def _fallback_range(notice: str) -> dict[str, Any]:
+    today = _dt.date.today()
+    s, e = today - _dt.timedelta(days=28), today
+    return {"preset": "last_28", "start": s.isoformat(), "end": e.isoformat(),
+            "label": f"Last 28 days ({s.isoformat()} → {e.isoformat()})", "notice": notice}
+
+
+def _resolve_date_range(preset: str, start_s: str, end_s: str) -> dict[str, Any]:
+    """Resolve a preset/custom selection into concrete ISO start/end + a display label.
+    Bad/invalid custom input falls back to Last 28 days with a notice (never raises)."""
+    today = _dt.date.today()
+    iso = lambda d: d.isoformat()  # noqa: E731
+    preset = (preset or "last_28").strip()
+    if preset == "custom":
+        try:
+            s = _dt.date.fromisoformat((start_s or "").strip())
+            e = _dt.date.fromisoformat((end_s or "").strip())
+        except Exception:
+            return _fallback_range("Invalid custom dates — defaulted to Last 28 days.")
+        if e > today:
+            e = today
+        earliest = today - _dt.timedelta(days=GSC_MAX_LOOKBACK_DAYS)
+        if s < earliest:
+            s = earliest
+        if s > e:
+            return _fallback_range("Custom start date is after the end date — defaulted to Last 28 days.")
+        return {"preset": "custom", "start": iso(s), "end": iso(e), "label": f"Custom ({iso(s)} → {iso(e)})", "notice": None}
+    presets = {
+        "yesterday": (today - _dt.timedelta(days=1), today - _dt.timedelta(days=1), "Yesterday"),
+        "last_7": (today - _dt.timedelta(days=7), today, "Last 7 days"),
+        "last_28": (today - _dt.timedelta(days=28), today, "Last 28 days"),
+        "last_90": (today - _dt.timedelta(days=90), today, "Last 90 days"),
+    }
+    s, e, name = presets.get(preset, presets["last_28"])
+    used = preset if preset in presets else "last_28"
+    return {"preset": used, "start": iso(s), "end": iso(e), "label": f"{name} ({iso(s)} → {iso(e)})", "notice": None}
+
+
+def _date_range_of(rr: dict[str, Any]) -> dict[str, Any]:
+    """Stored date range for a recurring run (for display). Old runs default to Last 28 days."""
+    try:
+        sj = json.loads(rr.get("settings_json") or "{}")
+    except Exception:
+        sj = {}
+    start, end = sj.get("date_start"), sj.get("date_end")
+    return {
+        "label": sj.get("date_label") or "Last 28 days",
+        "inline": (f"{start} → {end}" if start and end else "the last 28 days"),
+        "notice": sj.get("date_notice"),
+        "start": start, "end": end,
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -276,7 +335,8 @@ def _compute_rechecks(
 GSC_STORE_CAP = 300  # max query×page rows stored per recurring run (opportunities first)
 
 
-def _run_gsc_check(conn, recurring_run_id: int, gsc_property: str | None, project_id: int | None = None) -> dict[str, Any]:
+def _run_gsc_check(conn, recurring_run_id: int, gsc_property: str | None, project_id: int | None = None,
+                   start_date: str | None = None, end_date: str | None = None) -> dict[str, Any]:
     """Fetch Search Console query data and store it for this recurring run, creating
     recurring tasks ONLY for real opportunities. Idempotent per recurring_run_id
     (delete + reinsert) and fully failure-tolerant: any problem stores nothing and
@@ -301,7 +361,8 @@ def _run_gsc_check(conn, recurring_run_id: int, gsc_property: str | None, projec
             creds = None
 
     try:
-        result = search_console_service.fetch_query_report(gsc_property, credentials=creds)
+        result = search_console_service.fetch_query_report(gsc_property, credentials=creds,
+                                                           start_date=start_date, end_date=end_date)
     except Exception as e:  # adapter already guards; this is belt-and-suspenders
         return {"configured": False, "message": f"Search Console unavailable: {e}", "stored": 0, "tasks": 0}
 
@@ -352,7 +413,8 @@ def _run_gsc_check(conn, recurring_run_id: int, gsc_property: str | None, projec
 GA4_STORE_CAP = 300  # max page/landing rows stored per recurring run (weak pages first)
 
 
-def _run_ga4_check(conn, recurring_run_id: int, ga4_property: str | None, project_id: int | None = None) -> dict[str, Any]:
+def _run_ga4_check(conn, recurring_run_id: int, ga4_property: str | None, project_id: int | None = None,
+                   start_date: str | None = None, end_date: str | None = None) -> dict[str, Any]:
     """Fetch GA4 behavior data and store it for this recurring run, creating recurring
     tasks ONLY for real weak-behavior pages. Idempotent per recurring_run_id
     (delete + reinsert) and fully failure-tolerant: any problem stores nothing and
@@ -376,7 +438,8 @@ def _run_ga4_check(conn, recurring_run_id: int, ga4_property: str | None, projec
             creds = None
 
     try:
-        result = ga4_service.fetch_behavior_report(ga4_property, credentials=creds)
+        result = ga4_service.fetch_behavior_report(ga4_property, credentials=creds,
+                                                   start_date=start_date, end_date=end_date)
     except Exception as e:  # adapter already guards; belt-and-suspenders
         return {"configured": False, "message": f"GA4 unavailable: {e}", "stored": 0, "tasks": 0}
 
@@ -574,6 +637,20 @@ def _form_body(project: dict[str, Any], runs: list[dict[str, Any]], settings: di
             <option value='custom'>Custom (later)</option>
           </select></label>
       </div>
+      <div class='grid2'>
+        <label class='fld'><span>Search Console / GA4 date range</span>
+          <select name='date_preset' onchange="var c=document.getElementById('customdates');if(c)c.style.display=this.value==='custom'?'flex':'none'">
+            <option value='last_28' selected>Last 28 days</option>
+            <option value='yesterday'>Yesterday</option>
+            <option value='last_7'>Last 7 days</option>
+            <option value='last_90'>Last 90 days</option>
+            <option value='custom'>Custom range…</option>
+          </select></label>
+        <label class='fld'><span>Custom range (used only if “Custom” is selected)</span>
+          <span id='customdates' style='display:none;gap:6px'>
+            <input type='date' name='date_start'> <input type='date' name='date_end'></span></label>
+      </div>
+      <p class='muted small'>Search Console &amp; GA4 data are fetched for this range at run time; Blog Opportunities use the same range.</p>
       {baseline_field}
       <label class='fld'><span>Optional notes</span><textarea name='notes' rows='3'></textarea></label>
       <details class='tree' style='margin-top:6px'>
@@ -603,6 +680,9 @@ def recurring_create(
     keyword_suggestions: str = Form(""),
     run_type: str = Form("manual"),
     schedule_frequency: str = Form("monthly"),
+    date_preset: str = Form("last_28"),
+    date_start: str = Form(""),
+    date_end: str = Form(""),
     notes: str = Form(""),
 ):
     with connect(DB_PATH) as conn:
@@ -630,6 +710,7 @@ def recurring_create(
         ga4_property = (ints.get("ga4") or {}).get("property_value") or None
         user = getattr(request.state, "user", None)
         owner_id = int(user["id"]) if user else None
+        date_range = _resolve_date_range(date_preset, date_start, date_end)
         settings = {
             "competitor_suggestions": _split_list(competitor_suggestions),
             "keyword_suggestions": _split_list(keyword_suggestions),
@@ -638,6 +719,12 @@ def recurring_create(
             # Phase 5 metadata only: which credential mode each connector used (for the badge).
             "gsc_auth_mode": (ints.get("gsc") or {}).get("auth_mode"),
             "ga4_auth_mode": (ints.get("ga4") or {}).get("auth_mode"),
+            # Phase 6.1: resolved GSC/GA4 date range used for this run.
+            "date_preset": date_range["preset"],
+            "date_start": date_range["start"],
+            "date_end": date_range["end"],
+            "date_label": date_range["label"],
+            "date_notice": date_range["notice"],
         }
         recurring_run_id = insert_returning_id(
             conn,
@@ -658,11 +745,13 @@ def recurring_create(
         )
         _compute_rechecks(conn, recurring_run_id, baseline, compare)
         try:
-            _run_gsc_check(conn, recurring_run_id, gsc_property or None, project_id=project_id)
+            _run_gsc_check(conn, recurring_run_id, gsc_property or None, project_id=project_id,
+                           start_date=date_range["start"], end_date=date_range["end"])
         except Exception:
             pass  # Search Console must never break recurring-run creation
         try:
-            _run_ga4_check(conn, recurring_run_id, ga4_property or None, project_id=project_id)
+            _run_ga4_check(conn, recurring_run_id, ga4_property or None, project_id=project_id,
+                           start_date=date_range["start"], end_date=date_range["end"])
         except Exception:
             pass  # GA4 must never break recurring-run creation
         try:
@@ -793,6 +882,7 @@ def _gsc_section(conn, rr: dict[str, Any]) -> str:
     A = _ui()
     safe, filter_bar = A.safe, A.filter_bar
     rid = int(rr["id"])
+    dr_inline = _date_range_of(rr)["inline"]
     rows = rows_to_dicts(conn.execute(
         "SELECT * FROM gsc_query_checks WHERE recurring_run_id = ? ORDER BY impressions DESC, id",
         (rid,),
@@ -805,7 +895,7 @@ def _gsc_section(conn, rr: dict[str, Any]) -> str:
                    "form and run again to pull query data.")
         elif search_console_service.is_configured():
             msg = ("Connected, but no Search Console data was stored for this run. The property may have no "
-                   "data for the last 28 days, the service account may lack access to it, or the API was "
+                   f"data for {dr_inline}, the service account may lack access to it, or the API was "
                    "unavailable when the run executed — re-run the recurring check to retry.")
         else:
             msg = search_console_service.status_message()
@@ -848,7 +938,7 @@ def _gsc_section(conn, rr: dict[str, Any]) -> str:
 
     # Success summary (rows exist).
     summary = f"""
-      <p class='muted'><strong>Real Search Console data loaded.</strong> Queries by page over the last 28 days —
+      <p class='muted'><strong>Real Search Console data loaded.</strong> Queries by page over {dr_inline} —
         metrics are Clicks · Impressions · CTR · Average Position (Search Console does not provide monthly search volume).</p>
       <div class='cards'>
         {card('Total queries', f'{total_queries:,}')}
@@ -929,7 +1019,7 @@ def _gsc_section(conn, rr: dict[str, Any]) -> str:
       <div class='section-header'><h3>Early signals</h3>
         <span class='pill NotAvailable'>Informational · low confidence · no tasks</span></div>
       <p class='muted small'>Queries that didn't meet the opportunity thresholds (most have low impressions, under
-        {threshold} in the last 28 days). Showing first {min(cap, len(early))} of {len(early)} — no tasks, no search volume implied.</p>
+        {threshold} in {dr_inline}). Showing first {min(cap, len(early))} of {len(early)} — no tasks, no search volume implied.</p>
       <div class='tablewrap'><table id='gscearly'><tr><th>Page URL</th><th>Query</th><th>Clicks</th><th>Impressions</th><th>CTR</th><th>Average Position</th></tr>{srows}</table></div>
       {more_btn}
     </div>
@@ -946,6 +1036,7 @@ def _ga4_section(conn, rr: dict[str, Any]) -> str:
     A = _ui()
     safe, filter_bar = A.safe, A.filter_bar
     rid = int(rr["id"])
+    dr_inline = _date_range_of(rr)["inline"]
     rows = rows_to_dicts(conn.execute(
         "SELECT * FROM ga4_behavior_checks WHERE recurring_run_id = ? ORDER BY sessions DESC, id",
         (rid,),
@@ -958,7 +1049,7 @@ def _ga4_section(conn, rr: dict[str, Any]) -> str:
                    "recurring form and run again to pull behavior data.")
         elif ga4_service.is_configured():
             msg = ("Connected, but no GA4 behavior data was stored for this run. The property may have no data "
-                   "for the last 28 days, the service account may lack access to it, or the API was unavailable "
+                   f"for {dr_inline}, the service account may lack access to it, or the API was unavailable "
                    "when the run executed — re-run the recurring check to retry.")
         else:
             msg = ga4_service.status_message()
@@ -1011,7 +1102,7 @@ def _ga4_section(conn, rr: dict[str, Any]) -> str:
                 "Weak landing page": "weaklanding"}.get(reason or "", "")
 
     summary = f"""
-      <p class='muted'><strong>Real GA4 behavior data loaded.</strong> {escape(scope)} over the last 28 days{escape(scope_note)} —
+      <p class='muted'><strong>Real GA4 behavior data loaded.</strong> {escape(scope)} over {dr_inline}{escape(scope_note)} —
         metrics are Sessions · Users · Views · Engagement rate · Bounce rate · Average engagement time per session
         (no conversions or revenue are pulled).</p>
       <div class='cards'>
@@ -1089,7 +1180,7 @@ def _ga4_section(conn, rr: dict[str, Any]) -> str:
       <div class='section-header'><h3>GA4 — other pages</h3>
         <span class='pill NotAvailable'>Informational · low confidence · no tasks</span></div>
       <p class='muted small'>Pages that didn't trigger a weak-behavior signal (most have low traffic, under
-        {ga4_service.MIN_SESSIONS} sessions in the last 28 days). Showing first {min(cap, len(early))} of {len(early)} —
+        {ga4_service.MIN_SESSIONS} sessions in {dr_inline}). Showing first {min(cap, len(early))} of {len(early)} —
         no tasks, no conversions/revenue implied.</p>
       <div class='tablewrap'><table id='ga4early'><tr><th>Page</th><th>Sessions</th><th>Users</th><th>Views</th><th>Engagement Rate</th>
         <th>Bounce Rate</th><th>Avg Eng. Time/Session</th></tr>{erows}</table></div>
@@ -1444,6 +1535,9 @@ def recurring_report(rid: int):
     </script>
     """
     _pid = rr.get("pid")
+    _dr = _date_range_of(rr)
+    _dr_notice = (f"<p class='muted small' style='color:#95630a;margin:4px 0 0'>{safe(_dr['notice'])}</p>"
+                  if _dr.get("notice") else "")
     _gsc_src = (f"<span class='pill {'Healthy' if rr.get('gsc_property') else 'NotAvailable'}'>"
                 f"Search Console: {'connected' if rr.get('gsc_property') else 'not connected'}</span>")
     _ga4_src = (f"<span class='pill {'Healthy' if rr.get('ga4_property') else 'NotAvailable'}'>"
@@ -1455,9 +1549,10 @@ def recurring_report(rid: int):
         <a href='/projects/{_pid}'>← {safe(site_name(rr['domain']))}</a>
         <span>{safe(rr.get('created_at'))}</span>
         <span class='pill'>Run: {safe(rr.get('run_type'))}</span>
-        <span class='pill'>Window: last 28 days</span>
+        <span class='pill'>Window: {safe(_dr['label'])}</span>
         {_gsc_src} {_ga4_src}
       </div>
+      {_dr_notice}
       <div class='report-actions'>
         <a class='btn secondary' href='/projects/{_pid}/recurring/new'>↻ Run new recurring report</a>
         <a class='btn secondary' href='/audits/new?project_id={_pid}'>Run new On-Page audit</a>
