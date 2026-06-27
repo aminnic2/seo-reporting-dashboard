@@ -951,17 +951,20 @@ def compute_and_insert_checks(conn, run_id: int, page_id: int, page: dict[str, A
     better_keyword = keyword_pick.get("better_keyword")
     better_volume = keyword_pick.get("better_volume")
     final_keyword = str(keyword_pick["final_keyword"])
+    confidence = str(keyword_pick.get("current_confidence") or "Low")
 
-    # 1) Current focus keyword (evidence-based)
+    # 1) Detected / recommended primary keyword (evidence-based, phrase-aware)
     if current_keyword and current_keyword != "Not Available":
-        cur_status = "Healthy"
-        cur_detail = f"Detected focus keyword “{current_keyword}” from {keyword_pick['current_evidence']}."
+        cur_status = "Healthy" if confidence in ("High", "Medium") else "Needs Work"
+        cur_detail = (f"Detected primary keyword: “{current_keyword}”. "
+                      f"Evidence: {keyword_pick['current_evidence']}. Confidence: {confidence}.")
     else:
         cur_status = "Needs Work"
         cur_detail = "No clear focus keyword could be detected from the URL, title, H1, or body text."
     checks.append((
         "current_optimized_keyword", None, cur_status, cur_detail,
-        "Use one clear target keyword across the title, H1, meta description, body copy, anchors, and image text.",
+        f"Recommended primary keyword: “{final_keyword}”. Use one clear target keyword across the title, H1, "
+        "meta description, body copy, anchors, and image text.",
     ))
 
     # 2) Better keyword suggestion (only real uploaded keywords; otherwise keep current)

@@ -270,6 +270,7 @@ def select_keyword(page: dict[str, Any], keyword_rows: list[dict[str, Any]], tar
         "better_keyword": better_keyword,
         "better_volume": better_volume,
         "final_keyword": final_keyword or "Not Available",
+        "current_confidence": cur.get("confidence") or "Low",
         # back-compat keys (older callers / tests):
         "recommended_keyword": final_keyword or "Not Available",
         "search_volume": better_volume if better_volume is not None else "Not Available",
@@ -284,49 +285,96 @@ _GENERIC_KW = {
 }
 
 
+# Transactional terms that signal a commercial-intent phrase (small tiebreaker bonus).
+_COMMERCIAL_TERMS = {
+    "rental", "rent", "hire", "buy", "booking", "book", "price", "prices",
+    "mietwagen", "kaufen", "preis", "location", "voiture",
+}
+
+
+def _ngrams(tokens: list[str], nmin: int = 1, nmax: int = 4) -> list[str]:
+    """Contiguous word n-grams (sizes nmin..nmax) from a token list."""
+    out: list[str] = []
+    n = len(tokens)
+    for size in range(nmin, min(nmax, n) + 1):
+        out.extend(" ".join(tokens[i:i + size]) for i in range(n - size + 1))
+    return out
+
+
 def detect_current_keyword(page: dict[str, Any]) -> dict[str, Any]:
-    """Detect the keyword a page currently appears optimized for, using page evidence
-    (URL slug + SEO title + H1 are the strongest signals; body repetition reinforces).
-    Returns {"keyword": str, "sources": str} where ``sources`` explains the evidence."""
+    """Detect the keyword a page currently appears optimized for. Prefers meaningful 2–4
+    word SEO phrases over generic single words, using URL/domain + SEO title + H1 as the
+    strongest *aligned* signals (body repetition reinforces). Returns
+    {"keyword", "sources", "confidence"} — extra keys are backward-compatible."""
+    from urllib.parse import urlparse
+
     url = str(page.get("url") or "").lower()
-    slug = re.sub(r"^https?://[^/]+", "", url)
-    slug_tokens = set(meaningful_words(slug.replace("-", " ").replace("/", " ").replace("_", " ")))
-    title_tokens = set(meaningful_words(str(page.get("title") or "")))
-    h1_tokens = set(meaningful_words(str(page.get("h1") or "")))
-    meta_tokens = set(meaningful_words(str(page.get("meta_description") or "")))
-    body_counts = Counter(meaningful_words(str(page.get("visible_text") or "")))
+    parsed = urlparse(url if "//" in url else "//" + url)
+    domain = re.sub(r"\.[a-z.]+$", "", re.sub(r"^www\.", "", parsed.netloc))  # drop www + TLD
+    slug_text = (domain + " " + parsed.path).replace("-", " ").replace("/", " ").replace("_", " ").replace(".", " ")
 
-    candidates = {t for t in (slug_tokens | title_tokens | h1_tokens) if len(t) > 2 and t not in _GENERIC_KW}
+    slug_tokens = meaningful_words(slug_text)
+    title_tokens = meaningful_words(str(page.get("title") or ""))
+    h1_tokens = meaningful_words(str(page.get("h1") or ""))
+    meta_tokens = meaningful_words(str(page.get("meta_description") or ""))
+    body_tokens = meaningful_words(str(page.get("visible_text") or ""))
+    body_joined = " ".join(body_tokens)
+
+    slug_g = set(_ngrams(slug_tokens))
+    title_g = set(_ngrams(title_tokens))
+    h1_g = set(_ngrams(h1_tokens))
+    meta_g = set(_ngrams(meta_tokens))
+
+    # Candidate phrases come from the strong signals; drop pure single-word filler.
+    candidates = {g for g in (slug_g | title_g | h1_g) if not (len(g.split()) == 1 and g in _GENERIC_KW)}
     if not candidates:
-        if body_counts:
-            top = [w for w, _ in body_counts.most_common(5) if w not in _GENERIC_KW and len(w) > 2]
-            if top:
-                return {"keyword": top[0], "sources": "repeated body text"}
-        return {"keyword": "", "sources": ""}
+        body_phrases = _ngrams(body_tokens, 2, 3)
+        if body_phrases:
+            return {"keyword": Counter(body_phrases).most_common(1)[0][0], "sources": "repeated body text", "confidence": "Low"}
+        body_words = [w for w in body_tokens if w not in _GENERIC_KW]
+        if body_words:
+            return {"keyword": Counter(body_words).most_common(1)[0][0], "sources": "repeated body text", "confidence": "Low"}
+        return {"keyword": "", "sources": "", "confidence": "Low"}
 
-    def score(token: str) -> tuple[int, list[str]]:
-        points, sources = 0, []
-        if token in slug_tokens:
-            points += 3
-            sources.append("URL slug")
-        if token in title_tokens:
-            points += 2
-            sources.append("SEO title")
-        if token in h1_tokens:
-            points += 2
-            sources.append("H1")
-        if token in meta_tokens:
-            points += 1
-        body_hits = body_counts.get(token, 0)
-        points += min(body_hits, 5)
-        if body_hits >= 3:
-            sources.append("repeated body text")
-        return points, sources
+    def score(phrase: str) -> tuple[int, list[str], bool, bool, bool]:
+        ws = phrase.split()
+        L = len(ws)
+        pts = 0
+        src: list[str] = []
+        in_slug, in_title, in_h1, in_meta = phrase in slug_g, phrase in title_g, phrase in h1_g, phrase in meta_g
+        if in_slug:
+            pts += 3; src.append("URL/domain")
+        if in_title:
+            pts += 2; src.append("SEO title")
+        if in_h1:
+            pts += 2; src.append("H1")
+        if in_meta:
+            pts += 1
+        hits = body_joined.count(phrase) if L > 1 else body_tokens.count(phrase)
+        pts += min(hits, 5)
+        if hits >= 2:
+            src.append("repeated body text")
+        pts += {1: 0, 2: 3, 3: 5, 4: 3}.get(L, 0)          # prefer 2–4 word phrases
+        if in_slug and (in_title or in_h1):
+            pts += 8                                        # URL/domain + title/H1 alignment
+        elif in_title and in_h1:
+            pts += 6
+        if any(w in _COMMERCIAL_TERMS for w in ws):
+            pts += 2                                        # commercial intent
+        if L == 1:
+            pts -= 3                                        # a strong phrase should beat a lone word
+        return pts, src, in_slug, in_title, in_h1
 
-    scored = sorted(((token, *score(token)) for token in candidates), key=lambda item: item[1], reverse=True)
-    keyword, _, sources = scored[0]
+    scored = sorted(((p, *score(p)) for p in candidates), key=lambda it: (it[1], len(it[0].split())), reverse=True)
+    keyword, _pts, sources, in_slug, in_title, in_h1 = scored[0]
+    if in_slug and (in_title or in_h1):
+        confidence = "High"
+    elif in_title or in_h1:
+        confidence = "Medium"
+    else:
+        confidence = "Low"
     sources_text = ", ".join(dict.fromkeys(sources)) or "page URL and title signals"
-    return {"keyword": keyword, "sources": sources_text}
+    return {"keyword": keyword, "sources": sources_text, "confidence": confidence}
 
 
 def keyword_density(visible_text: str, keyword: str) -> dict[str, Any]:
