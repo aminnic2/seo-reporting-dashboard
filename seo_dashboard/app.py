@@ -1584,6 +1584,35 @@ def html_page(title: str, body: str) -> HTMLResponse:
             .report-meta .pill {{ font-size: 11px; }}
             .fbar button.active {{ background: #0b57d0; border-color: #0b57d0; color: #fff; }}
             @media (max-width: 720px) {{ .cards {{ grid-template-columns: repeat(2, minmax(140px, 1fr)); }} }}
+            /* Phase 6.4 — SaaS polish (additive overrides; render/CSS only) */
+            body {{ line-height: 1.5; }}
+            main {{ padding: 26px 32px 64px; }}
+            h1 {{ font-size: 26px; letter-spacing: -.3px; }}
+            .section {{ padding: 20px 22px; margin: 16px 0; border-radius: 14px; border-color: #e8ebf1; }}
+            .section-header {{ align-items: center; margin-bottom: 14px; padding-bottom: 11px; border-bottom: 1px solid #f0f2f6; }}
+            .section-header h3 {{ font-size: 15px; font-weight: 700; color: #1f2430; }}
+            .card {{ min-height: auto; padding: 14px 16px; border-radius: 12px; border-color: #e8ebf1; transition: box-shadow .15s ease, transform .15s ease; }}
+            .card:hover {{ box-shadow: 0 4px 12px rgba(16,24,40,.10); transform: translateY(-1px); }}
+            .card strong {{ font-size: 12px; text-transform: uppercase; letter-spacing: .4px; color: #6b7480; margin-bottom: 6px; }}
+            .kpi {{ font-size: 22px; line-height: 1.2; }}
+            .cards {{ gap: 12px; margin: 16px 0; }}
+            .btn {{ border-radius: 8px; transition: background .15s ease, box-shadow .15s ease, border-color .15s ease; box-shadow: 0 1px 2px rgba(11,87,208,.18); }}
+            .btn:hover {{ box-shadow: 0 3px 8px rgba(11,87,208,.28); }}
+            .btn.secondary {{ box-shadow: none; }}
+            .btn.secondary:hover {{ background: #f3f7ff; }}
+            .pill {{ padding: 3px 11px; font-size: 11.5px; letter-spacing: .2px; }}
+            .fbar {{ display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 12px; }}
+            .fbar button {{ margin: 0; padding: 6px 13px; transition: background .12s ease, color .12s ease, border-color .12s ease; }}
+            .fbar button .chipcnt {{ display: inline-block; min-width: 16px; padding: 0 5px; margin-left: 5px; border-radius: 999px; background: rgba(16,24,40,.08); font-size: 11px; font-weight: 600; }}
+            .fbar button.active .chipcnt {{ background: rgba(255,255,255,.28); }}
+            .report-title {{ font-size: 28px; }}
+            .report-meta {{ gap: 6px 12px; }}
+            .report-actions {{ margin-top: 12px; }}
+            .muted {{ color: #6b7480; }}
+            th {{ background: #29324a; font-size: 12.5px; letter-spacing: .2px; }}
+            td {{ font-size: 13.5px; }}
+            a {{ transition: color .12s ease; }}
+            .empty-note {{ background: #f7f9fc; border: 1px dashed #d9deea; border-radius: 10px; padding: 16px 18px; color: #5b6472; }}
           </style>
         </head>
         <body><header><strong>SEO Dashboard</strong><nav><a href="/">Home</a><a href="/logout">Logout</a></nav></header><main>{body}</main>

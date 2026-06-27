@@ -906,7 +906,7 @@ def _gsc_section(conn, rr: dict[str, Any]) -> str:
         <div class='section'>
           <div class='section-header'><h3>Search Console Query Check</h3>
             <span class='pill NotAvailable'>Connector not configured / no data</span></div>
-          <p class='muted'>{safe(msg)}</p>
+          <p class='empty-note'>{safe(msg)}</p>
           <p class='muted small'>When available, metrics are Clicks · Impressions · CTR · Average Position.
             Search Console does not provide monthly search volume.</p>
         </div>
@@ -1060,7 +1060,7 @@ def _ga4_section(conn, rr: dict[str, Any]) -> str:
         <div class='section'>
           <div class='section-header'><h3>GA4 Behavior Insights</h3>
             <span class='pill NotAvailable'>Connector not configured / no data</span></div>
-          <p class='muted'>{safe(msg)}</p>
+          <p class='empty-note'>{safe(msg)}</p>
           <p class='muted small'>When available, metrics are Sessions · Users · Views · Engagement rate ·
             Bounce rate · Average engagement time per session. No conversions or revenue are pulled.</p>
         </div>
@@ -1214,7 +1214,7 @@ def _blog_section(conn, rr: dict[str, Any]) -> str:
         return f"""
         <div class='section'>
           <div class='section-header'><h3>Blog Opportunities</h3><span class='pill NotAvailable'>None</span></div>
-          <p class='muted'>{safe(msg)}</p>
+          <p class='empty-note'>{safe(msg)}</p>
         </div>
         """
 
@@ -1274,8 +1274,20 @@ def _blog_section(conn, rr: dict[str, Any]) -> str:
 
     chips = [("all", "All"), ("high", "High"), ("medium", "Medium"), ("low", "Low"),
              ("gsc", "GSC"), ("ga4", "GA4"), ("audit", "Audit"), ("mixed", "Mixed")]
+
+    def _chip_count(v: str) -> int:
+        # mirror the client-side blogFilter token match so counts always agree with what filters
+        if v == "all":
+            return total
+        n = 0
+        for r in rows:
+            tok = " " + str(r.get("priority") or "").lower() + " " + src_token(str(r.get("source_of_opportunity") or "")) + " "
+            if tok.find(" " + v + " ") >= 0:
+                n += 1
+        return n
+
     fbar = "".join(
-        f"<button class='{'active' if v == 'all' else ''}' data-v='{v}' onclick=\"blogFilter(this,'{v}')\">{escape(l)}</button>"
+        f"<button class='{'active' if v == 'all' else ''}' data-v='{v}' onclick=\"blogFilter(this,'{v}')\">{escape(l)}<span class='chipcnt'>{_chip_count(v)}</span></button>"
         for v, l in chips
     )
     style = """
@@ -1406,7 +1418,7 @@ def recurring_report(rid: int):
     else:
         recheck_section = (
             "<div class='section'><div class='section-header'><h3>Recheck Existing Issues</h3></div>"
-            "<p class='muted'>No open issues were recorded in the baseline audit — nothing to recheck.</p></div>"
+            "<p class='empty-note'>No open issues were recorded in the baseline audit — nothing to recheck.</p></div>"
         )
 
     # Trends stays a later-phase placeholder (Phase 5 excludes it by product decision).
@@ -1494,10 +1506,10 @@ def recurring_report(rid: int):
     )
     tab_css = """
     <style>
-    .tabnav{position:sticky;top:0;z-index:5;background:#eef1f6;display:flex;flex-wrap:wrap;gap:6px;padding:10px 0;margin:0 0 14px;border-bottom:1px solid #d9deea}
-    .tabbtn{padding:8px 14px;border:1px solid #d4d9e2;background:#fff;border-radius:8px;cursor:pointer;font-size:13px;font-weight:600;color:#3a4253}
-    .tabbtn:hover{background:#f3f5f9}
-    .tabbtn.active{background:#0b57d0;color:#fff;border-color:#0b57d0}
+    .tabnav{position:sticky;top:0;z-index:5;background:#eef1f6;display:flex;flex-wrap:wrap;gap:6px;padding:10px 0;margin:0 0 16px;border-bottom:1px solid #d9deea;box-shadow:0 3px 8px rgba(16,24,40,.05)}
+    .tabbtn{padding:8px 15px;border:1px solid #d4d9e2;background:#fff;border-radius:999px;cursor:pointer;font-size:13px;font-weight:600;color:#3a4253;transition:all .12s ease}
+    .tabbtn:hover{background:#f3f5f9;border-color:#c3cad6}
+    .tabbtn.active{background:#0b57d0;color:#fff;border-color:#0b57d0;box-shadow:0 2px 6px rgba(11,87,208,.25)}
     </style>
     """
     tab_js = """
@@ -1870,7 +1882,7 @@ def project_recurring_block(conn, project_id: int) -> str:
     if not runs:
         return (
             "<div class='section'><div class='section-header'><h3>Off-Page / Recurring SEO</h3></div>"
-            f"<p class='muted'>No recurring checks yet. {new_btn}</p></div>"
+            f"<p class='empty-note'>No recurring checks yet. {new_btn}</p></div>"
         )
     latest = runs[0]
     summ = row_to_dict(conn.execute(
