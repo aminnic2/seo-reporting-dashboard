@@ -25,7 +25,7 @@ services:
     build: .
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-seo}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-seo}
-      DASHBOARD_BASE_URL: ${DASHBOARD_BASE_URL:-https://your-dashboard-host.example.com}
+      DASHBOARD_BASE_URL: ${DASHBOARD_BASE_URL:-http://localhost:8000}
       ADMIN_EMAIL: ${ADMIN_EMAIL:-director}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set ADMIN_PASSWORD in .env}
       COOKIE_SECURE: ${COOKIE_SECURE:-true}

@@ -6,3 +6,26 @@ __pycache__/
 *.pyc
 *.log
 .env
+
+# Virtualenv
+.venv/
+venv/
+
+# Editors / tooling
+.vscode/
+.idea/
+.claude/
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Credentials
+credentials/
+secrets/
+*credentials*.json
+*client_secret*.json
+*service-account*.json
+*.pem
+*.key

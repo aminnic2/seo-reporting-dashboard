@@ -278,10 +278,13 @@ def select_keyword(page: dict[str, Any], keyword_rows: list[dict[str, Any]], tar
     }
 
 
+# Generic tokens that carry no keyword signal. Brand names are deliberately NOT
+# listed here: a site's own brand token is project-specific and belongs in
+# per-project configuration, not in a shared constant.
 _GENERIC_KW = {
     "online", "shop", "kaufen", "finden", "schweiz", "swiss", "beste", "besten", "modelle",
     "home", "page", "www", "com", "der", "die", "das", "und", "mit", "fur", "sie", "ich",
-    "wie", "new", "neu", "example-shop", "jetzt", "hier", "mehr", "alle", "the", "for", "and", "with",
+    "wie", "new", "neu", "jetzt", "hier", "mehr", "alle", "the", "for", "and", "with",
 }
 
 
